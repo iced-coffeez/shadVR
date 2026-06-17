@@ -29,7 +29,7 @@ s32 PS4_SYSV_ABI sceHmdSetupDialogGetResult(OrbisHmdSetupDialogResult* result) {
     LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
     // Simulates behavior of user pressing circle to cancel the dialog.
     // Result::OK would mean a headset was connected.
-    result->result = Libraries::CommonDialog::Result::USER_CANCELED;
+    result->result = Libraries::CommonDialog::Result::OK;
     return ORBIS_OK;
 }
 

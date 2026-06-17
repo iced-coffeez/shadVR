@@ -297,7 +297,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, SceVideoOutResolutio
 
 s32 PS4_SYSV_ABI sceVideoOutOpen(Libraries::UserService::OrbisUserServiceUserId userId, s32 busType,
                                  s32 index, const void* param) {
-    LOG_INFO(Lib_VideoOut, "called");
+    LOG_INFO(Lib_VideoOut, "userId = {}, busType = {}, index = {}", userId, busType, index);
     ASSERT(busType == SCE_VIDEO_OUT_BUS_TYPE_MAIN);
 
     if (index != 0) {
