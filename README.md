@@ -11,6 +11,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <br>
 </h1>
 
+## i just stole everything from the shadPS4 Github, fight me >:P
+
 <h1 align="center">
  <a href="https://discord.gg/bFJxfftGW6">
         <img src="https://img.shields.io/discord/1080089157554155590?color=5865F2&label=shadPS4%20Discord&logo=Discord&logoColor=white" width="275">
