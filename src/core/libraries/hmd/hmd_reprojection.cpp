@@ -5,12 +5,72 @@
 #include "core/libraries/error_codes.h"
 #include "core/libraries/hmd/hmd.h"
 #include "core/libraries/hmd/hmd_error.h"
+#include "core/libraries/kernel/equeue.h"
 #include "core/libraries/libs.h"
+
+#include <atomic>
 
 namespace Libraries::Hmd {
 
+namespace {
+
+struct ReprojectionUserEvent {
+    Kernel::OrbisKernelEqueue eq = 0;
+    s32 id = 0;
+    bool registered = false;
+};
+
+ReprojectionUserEvent start_event;
+ReprojectionUserEvent end_event;
+std::atomic<u32> reprojection_stop_log_count{0};
+
+void RegisterUserEvent(ReprojectionUserEvent& event, Kernel::OrbisKernelEqueue eq, s32 id,
+                       const char* name) {
+    event = {
+        .eq = eq,
+        .id = id,
+        .registered = true,
+    };
+
+    auto* equeue = Kernel::GetEqueue(eq);
+    if (equeue == nullptr) {
+        LOG_WARNING(Lib_Hmd, "{}: invalid equeue = {}, id = {}", name, eq, id);
+        return;
+    }
+
+    Kernel::EqueueEvent kernel_event{};
+    kernel_event.event.ident = id;
+    kernel_event.event.filter = Kernel::OrbisKernelEvent::Filter::User;
+    kernel_event.event.flags = Kernel::OrbisKernelEvent::Flags::Add;
+    kernel_event.event.udata = nullptr;
+    kernel_event.event.fflags = 0;
+    kernel_event.event.data = 0;
+    equeue->AddEvent(kernel_event);
+
+    LOG_INFO(Lib_Hmd, "{}: equeue = {}, id = {}", name, eq, id);
+}
+
+void TriggerUserEvent(const ReprojectionUserEvent& event, const char* name) {
+    if (!event.registered) {
+        return;
+    }
+
+    auto* equeue = Kernel::GetEqueue(event.eq);
+    if (equeue == nullptr) {
+        return;
+    }
+
+    if (!equeue->TriggerEvent(event.id, Kernel::OrbisKernelEvent::Filter::User, nullptr)) {
+        LOG_WARNING(Lib_Hmd, "{}: failed to trigger equeue = {}, id = {}", name, event.eq,
+                    event.id);
+    }
+}
+
+} // namespace
+
 s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStartMultilayer/start");
     return ORBIS_OK;
 }
 
@@ -21,11 +81,13 @@ s32 PS4_SYSV_ABI sceHmdReprojectionAddDisplayBuffer() {
 
 s32 PS4_SYSV_ABI sceHmdReprojectionClearUserEventEnd() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    end_event = {};
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionClearUserEventStart() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    start_event = {};
     return ORBIS_OK;
 }
 
@@ -90,23 +152,25 @@ s32 PS4_SYSV_ABI sceHmdReprojectionSetOutputMinColor() {
     return ORBIS_OK;
 }
 
-s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd() {
-    LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd(Kernel::OrbisKernelEqueue eq, s32 id) {
+    RegisterUserEvent(end_event, eq, id, "sceHmdReprojectionSetUserEventEnd");
     return ORBIS_OK;
 }
 
-s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventStart() {
-    LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventStart(Kernel::OrbisKernelEqueue eq, s32 id) {
+    RegisterUserEvent(start_event, eq, id, "sceHmdReprojectionSetUserEventStart");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStart() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStart/start");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStart2dVr() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStart2dVr/start");
     return ORBIS_OK;
 }
 
@@ -122,26 +186,35 @@ s32 PS4_SYSV_ABI sceHmdReprojectionStartLiveCapture() {
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer2() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStartMultilayer2/start");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNear() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStartWideNear/start");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNearWithOverlay() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStartWideNearWithOverlay/start");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStartWithOverlay() {
     LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    TriggerUserEvent(start_event, "sceHmdReprojectionStartWithOverlay/start");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdReprojectionStop() {
-    LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    if (reprojection_stop_log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LOG_ERROR(Lib_Hmd, "(STUBBED) called");
+    } else {
+        LOG_TRACE(Lib_Hmd, "(STUBBED) called");
+    }
+    TriggerUserEvent(end_event, "sceHmdReprojectionStop/end");
     return ORBIS_OK;
 }
 

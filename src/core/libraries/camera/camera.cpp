@@ -7,9 +7,11 @@
 #include "core/libraries/camera/camera.h"
 #include "core/libraries/camera/camera_error.h"
 #include "core/libraries/error_codes.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 
+#include <cstring>
 #include <utility>
 
 #include <thread>
@@ -24,6 +26,11 @@ static constexpr s32 c_width = 1280, c_height = 800;
 
 SDL_Camera* sdl_camera = nullptr;
 OrbisCameraConfigExtention output_config0, output_config1;
+
+static s32 OpenXROkOrCameraDisconnected() {
+    return Libraries::Hmd::OpenXR::GetState().enabled ? ORBIS_OK
+                                                        : ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+}
 
 s32 PS4_SYSV_ABI sceCameraAccGetData() {
     LOG_ERROR(Lib_Camera, "(STUBBED) called");
@@ -56,6 +63,9 @@ s32 PS4_SYSV_ABI sceCameraAudioGetData2(void* data) {
 
 s32 PS4_SYSV_ABI sceCameraAudioOpen() {
     LOG_DEBUG(Lib_Camera, "called");
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        return ORBIS_OK;
+    }
     // Returns error fatal as a side effect of not having a camera attached.
     return ORBIS_CAMERA_ERROR_FATAL;
 }
@@ -182,12 +192,12 @@ s32 PS4_SYSV_ABI sceCameraGetAutoWhiteBalance(s32 handle, OrbisCameraChannel cha
 
 s32 PS4_SYSV_ABI sceCameraGetCalibData() {
     LOG_ERROR(Lib_Camera, "(STUBBED) called");
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetCalibDataFromDevice() {
     LOG_ERROR(Lib_Camera, "(STUBBED) called");
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetCalibrationData(const OrbisCameraGetCalibrationDataParameter* param,
@@ -203,7 +213,27 @@ s32 PS4_SYSV_ABI sceCameraGetCalibrationData(const OrbisCameraGetCalibrationData
                 ORBIS_CAMERA_CALIBRATION_DATA_FUNCTION_TYPE_IMAGE_INVERSE_RECTIFICATION) {
         return ORBIS_CAMERA_ERROR_PARAM;
     }
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        std::memset(calibration_data, 0, sizeof(OrbisCameraCalibrationData));
+        calibration_data->format_type = param->format_type;
+        calibration_data->function_type = param->function_type;
+
+        for (auto& element : calibration_data->data) {
+            element.total_horizontal_verticies = 44;
+            element.total_vertical_verticies = 29;
+            for (u32 y = 0; y < element.total_vertical_verticies; y++) {
+                for (u32 x = 0; x < element.total_horizontal_verticies; x++) {
+                    const u32 index = y * element.total_horizontal_verticies + x;
+                    element.x_table[index] =
+                        static_cast<float>(x) / static_cast<float>(element.total_horizontal_verticies - 1);
+                    element.y_table[index] =
+                        static_cast<float>(y) / static_cast<float>(element.total_vertical_verticies - 1);
+                }
+            }
+        }
+        return ORBIS_OK;
+    }
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetConfig(s32 handle, OrbisCameraConfig* config) {
@@ -312,7 +342,7 @@ s32 PS4_SYSV_ABI sceCameraGetDeviceInfo(s32 reserved, OrbisCameraDeviceInfo* dev
         return ORBIS_CAMERA_ERROR_NOT_INIT;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetExposureGain(s32 handle, OrbisCameraChannel channel,
@@ -336,7 +366,7 @@ s32 PS4_SYSV_ABI sceCameraGetExposureGain(s32 handle, OrbisCameraChannel channel
 }
 
 static std::vector<u16> raw16_buffer1, raw16_buffer2;
-static std::vector<u8> raw8_buffer1, raw8_buffer2;
+static std::vector<u8> raw8_buffer1, raw8_buffer2, yuv422_buffer1, yuv422_buffer2;
 
 static void ConvertRGBA8888ToRAW16(const u8* src, u16* dst, int width, int height) {
     for (int y = 0; y < height; ++y) {
@@ -404,6 +434,23 @@ s32 PS4_SYSV_ABI sceCameraGetFrameData(s32 handle, OrbisCameraFrameData* frame_d
     LOG_DEBUG(Lib_Camera, "called");
     if (handle < 1 || frame_data == nullptr || frame_data->sizeThis > 584) {
         return ORBIS_CAMERA_ERROR_PARAM;
+    }
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        if (!g_library_opened) {
+            return ORBIS_CAMERA_ERROR_NOT_OPEN;
+        }
+        if (yuv422_buffer1.empty()) {
+            yuv422_buffer1.assign(c_width * c_height * 2, 0x80);
+            yuv422_buffer2.assign(c_width * c_height * 2, 0x80);
+        }
+
+        frame_data->pFramePointerList[0][0] = yuv422_buffer1.data();
+        frame_data->pFramePointerList[1][0] = yuv422_buffer2.data();
+        frame_data->frameSize[0][0] = static_cast<u32>(yuv422_buffer1.size());
+        frame_data->frameSize[1][0] = static_cast<u32>(yuv422_buffer2.size());
+        frame_data->meta.format[0][0] = ORBIS_CAMERA_FORMAT_YUV422;
+        frame_data->meta.format[1][0] = ORBIS_CAMERA_FORMAT_YUV422;
+        return ORBIS_OK;
     }
     if (!g_library_opened || !sdl_camera) {
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
@@ -528,7 +575,7 @@ s32 PS4_SYSV_ABI sceCameraGetProductInfo(void* product_info) {
         return ORBIS_CAMERA_ERROR_NOT_INIT;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetRegister() {
@@ -545,7 +592,7 @@ s32 PS4_SYSV_ABI sceCameraGetRegistryInfo(void* registry_info) {
         return ORBIS_CAMERA_ERROR_NOT_INIT;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraGetSaturation(s32 handle, OrbisCameraChannel channel, u32* saturation,
@@ -625,7 +672,9 @@ s32 PS4_SYSV_ABI sceCameraIsAttached(s32 index) {
         return ORBIS_CAMERA_ERROR_PARAM;
     }
     // 0 = disconnected, 1 = connected
-    return EmulatorSettings.GetCameraId() == -1 ? 0 : 1;
+    return (EmulatorSettings.GetCameraId() == -1 && !Libraries::Hmd::OpenXR::GetState().enabled)
+               ? 0
+               : 1;
 }
 
 s32 PS4_SYSV_ABI sceCameraIsConfigChangeDone() {
@@ -684,7 +733,7 @@ s32 PS4_SYSV_ABI sceCameraSetAttribute(s32 handle, OrbisCameraAttribute* attribu
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetAttributeInternal() {
@@ -713,7 +762,7 @@ s32 PS4_SYSV_ABI sceCameraSetAutoExposureGain(s32 handle, OrbisCameraChannel cha
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetAutoWhiteBalance(s32 handle, OrbisCameraChannel channel, u32 enable,
@@ -727,7 +776,7 @@ s32 PS4_SYSV_ABI sceCameraSetAutoWhiteBalance(s32 handle, OrbisCameraChannel cha
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetCalibData() {
@@ -745,7 +794,7 @@ s32 PS4_SYSV_ABI sceCameraSetConfig(s32 handle, OrbisCameraConfig* config) {
         LOG_ERROR(Lib_Camera, "ORBIS_CAMERA_ERROR_NOT_OPEN");
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
-    if (EmulatorSettings.GetCameraId() == -1) {
+    if (EmulatorSettings.GetCameraId() == -1 && !Libraries::Hmd::OpenXR::GetState().enabled) {
         LOG_ERROR(Lib_Camera, "ORBIS_CAMERA_ERROR_NOT_CONNECTED");
         return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
     }
@@ -789,7 +838,8 @@ s32 PS4_SYSV_ABI sceCameraSetConfigInternal(s32 handle, OrbisCameraConfig* confi
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return Libraries::Hmd::OpenXR::GetState().enabled ? sceCameraSetConfig(handle, config)
+                                                        : ORBIS_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 s32 PS4_SYSV_ABI sceCameraSetContrast(s32 handle, OrbisCameraChannel channel, u32 contrast,
@@ -803,7 +853,7 @@ s32 PS4_SYSV_ABI sceCameraSetContrast(s32 handle, OrbisCameraChannel channel, u3
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetDebugStop(u32 debug_stop_enable) {
@@ -825,7 +875,7 @@ s32 PS4_SYSV_ABI sceCameraSetDefectivePixelCancellation(s32 handle, OrbisCameraC
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetDefectivePixelCancellationInternal(s32 handle,
@@ -840,14 +890,14 @@ s32 PS4_SYSV_ABI sceCameraSetDefectivePixelCancellationInternal(s32 handle,
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetExposureGain(s32 handle, OrbisCameraChannel channel,
                                           OrbisCameraExposureGain* exposure_gain, void* option) {
     LOG_DEBUG(Lib_Camera, "called");
     if (handle < 1 || channel > OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_BOTH ||
-        channel < OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_0 || exposure_gain != nullptr ||
+        channel < OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_0 || exposure_gain == nullptr ||
         option != nullptr) {
         return ORBIS_CAMERA_ERROR_PARAM;
     }
@@ -855,7 +905,7 @@ s32 PS4_SYSV_ABI sceCameraSetExposureGain(s32 handle, OrbisCameraChannel channel
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetForceActivate() {
@@ -867,7 +917,7 @@ s32 PS4_SYSV_ABI sceCameraSetGamma(s32 handle, OrbisCameraChannel channel, Orbis
                                    void* option) {
     LOG_DEBUG(Lib_Camera, "called");
     if (handle < 1 || channel > OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_BOTH ||
-        channel < OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_0 || gamma != nullptr ||
+        channel < OrbisCameraChannel::ORBIS_CAMERA_CHANNEL_0 || gamma == nullptr ||
         option != nullptr) {
         return ORBIS_CAMERA_ERROR_PARAM;
     }
@@ -875,7 +925,7 @@ s32 PS4_SYSV_ABI sceCameraSetGamma(s32 handle, OrbisCameraChannel channel, Orbis
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetHue(s32 handle, OrbisCameraChannel channel, s32 hue, void* option) {
@@ -888,7 +938,7 @@ s32 PS4_SYSV_ABI sceCameraSetHue(s32 handle, OrbisCameraChannel channel, s32 hue
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetLensCorrection(s32 handle, OrbisCameraChannel channel, u32 enable,
@@ -902,7 +952,7 @@ s32 PS4_SYSV_ABI sceCameraSetLensCorrection(s32 handle, OrbisCameraChannel chann
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetLensCorrectionInternal(s32 handle, OrbisCameraChannel channel,
@@ -916,7 +966,7 @@ s32 PS4_SYSV_ABI sceCameraSetLensCorrectionInternal(s32 handle, OrbisCameraChann
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetProcessFocus() {
@@ -945,7 +995,7 @@ s32 PS4_SYSV_ABI sceCameraSetSaturation(s32 handle, OrbisCameraChannel channel, 
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetSharpness(s32 handle, OrbisCameraChannel channel, u32 sharpness,
@@ -962,7 +1012,7 @@ s32 PS4_SYSV_ABI sceCameraSetSharpness(s32 handle, OrbisCameraChannel channel, u
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraSetTrackerMode() {
@@ -1007,7 +1057,7 @@ s32 PS4_SYSV_ABI sceCameraSetWhiteBalance(s32 handle, OrbisCameraChannel channel
         return ORBIS_CAMERA_ERROR_NOT_OPEN;
     }
 
-    return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
+    return OpenXROkOrCameraDisconnected();
 }
 
 s32 PS4_SYSV_ABI sceCameraStart(s32 handle, OrbisCameraStartParameter* param) {
@@ -1029,6 +1079,12 @@ s32 PS4_SYSV_ABI sceCameraStart(s32 handle, OrbisCameraStartParameter* param) {
 
     if (param->formatLevel[0] > 1 || param->formatLevel[1] > 1) {
         LOG_ERROR(Lib_Camera, "Downscaled image retrieval isn't supported yet!");
+    }
+
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        yuv422_buffer1.assign(c_width * c_height * 2, 0x80);
+        yuv422_buffer2.assign(c_width * c_height * 2, 0x80);
+        return ORBIS_OK;
     }
 
     SDL_CameraID* devices = NULL;

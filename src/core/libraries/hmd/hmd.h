@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "core/libraries/kernel/equeue.h"
 #include "core/libraries/system/userservice.h"
 
 namespace Core::Loader {
@@ -84,8 +85,8 @@ s32 PS4_SYSV_ABI sceHmdReprojectionQueryOnionBuffSize();
 s32 PS4_SYSV_ABI sceHmdReprojectionSetCallback();
 s32 PS4_SYSV_ABI sceHmdReprojectionSetDisplayBuffers();
 s32 PS4_SYSV_ABI sceHmdReprojectionSetOutputMinColor();
-s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd();
-s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventStart();
+s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd(Kernel::OrbisKernelEqueue eq, s32 id);
+s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventStart(Kernel::OrbisKernelEqueue eq, s32 id);
 s32 PS4_SYSV_ABI sceHmdReprojectionStart();
 s32 PS4_SYSV_ABI sceHmdReprojectionStart2dVr();
 s32 PS4_SYSV_ABI sceHmdReprojectionStartCapture();

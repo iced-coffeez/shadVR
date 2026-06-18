@@ -13,10 +13,14 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
+#include <atomic>
+
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
 namespace Libraries::VideoOut {
+
+static std::atomic<u32> present_flip_log_count{0};
 
 constexpr static bool Is32BppPixelFormat(PixelFormat format) {
     switch (format) {
@@ -45,64 +49,91 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     main_port.resolution.full_height = height;
     main_port.resolution.pane_width = width;
     main_port.resolution.pane_height = height;
+    aux_social_port.resolution = main_port.resolution;
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
 }
 
 VideoOutDriver::~VideoOutDriver() = default;
 
-int VideoOutDriver::Open(const ServiceThreadParams* params) {
-    if (main_port.is_open) {
+int VideoOutDriver::Open(s32 bus_type, const ServiceThreadParams* params) {
+    VideoOutPort* port = nullptr;
+    s32 handle = 0;
+    switch (bus_type) {
+    case SCE_VIDEO_OUT_BUS_TYPE_MAIN:
+        port = &main_port;
+        handle = 1;
+        break;
+    case SCE_VIDEO_OUT_BUS_TYPE_AUX_SOCIAL_SCREEN:
+    case SCE_VIDEO_OUT_BUS_TYPE_AUX_GAME_LIVE_STREAMING:
+        port = &aux_social_port;
+        handle = 2;
+        break;
+    default:
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+
+    if (port->is_open) {
         return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
     }
-    main_port.is_open = true;
-    liverpool->SetVoPort(&main_port);
-    return 1;
+    port->is_open = true;
+    if (bus_type == SCE_VIDEO_OUT_BUS_TYPE_MAIN) {
+        liverpool->SetVoPort(&main_port);
+    }
+    return handle;
 }
 
 void VideoOutDriver::Close(s32 handle) {
     std::scoped_lock lock{mutex};
+    auto* port = GetPort(handle);
+    if (port == nullptr) {
+        return;
+    }
 
     // Mark as closed
-    main_port.is_open = false;
-    main_port.flip_rate = 0;
-    main_port.prev_index = -1;
+    port->is_open = false;
+    port->flip_rate = 0;
+    port->prev_index = -1;
 
     // Clear port information
-    std::memset(main_port.buffer_labels.data(), 0, sizeof(main_port.buffer_labels));
-    std::memset(main_port.groups.data(), 0, sizeof(main_port.groups));
-    std::memset(&main_port.vblank_status, 0, sizeof(main_port.vblank_status));
-    main_port.flip_status = FlipStatus{};
+    std::memset(port->buffer_labels.data(), 0, sizeof(port->buffer_labels));
+    std::memset(port->groups.data(), 0, sizeof(port->groups));
+    std::memset(&port->vblank_status, 0, sizeof(port->vblank_status));
+    port->flip_status = FlipStatus{};
 
     // Re-initialize buffers
-    std::memset(main_port.buffer_slots.data(), 0, sizeof(main_port.buffer_slots));
-    for (auto& buffer : main_port.buffer_slots) {
+    std::memset(port->buffer_slots.data(), 0, sizeof(port->buffer_slots));
+    for (auto& buffer : port->buffer_slots) {
         buffer.group_index = -1;
     }
 
     // Clear events
-    for (auto event : main_port.flip_events) {
+    for (auto event : port->flip_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
                                 Kernel::OrbisKernelEvent::Filter::VideoOut);
         }
     }
-    main_port.flip_events.clear();
-    for (auto event : main_port.vblank_events) {
+    port->flip_events.clear();
+    for (auto event : port->vblank_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
                                 Kernel::OrbisKernelEvent::Filter::VideoOut);
         }
     }
-    main_port.vblank_events.clear();
+    port->vblank_events.clear();
 }
 
 VideoOutPort* VideoOutDriver::GetPort(int handle) {
-    if (handle != 1) [[unlikely]] {
+    switch (handle) {
+    case 1:
+        return &main_port;
+    case 2:
+        return &aux_social_port;
+    default:
         return nullptr;
     }
-    return &main_port;
 }
 
 int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* const* addresses,
@@ -234,6 +265,12 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 }
 
 void VideoOutDriver::Flip(const Request& req) {
+    if (present_flip_log_count.fetch_add(1, std::memory_order_relaxed) < 128) {
+        const char* port_name = req.port == &main_port ? "main" : "aux";
+        LOG_INFO(Lib_VideoOut, "PresentFlip: port = {}, index = {}, flipArg = {}, eop = {}",
+                 port_name, req.index, req.flip_arg, req.eop);
+    }
+
     // Update HDR status before presenting.
     presenter->SetHDR(req.port->is_hdr);
 
@@ -355,6 +392,27 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return {};
     };
 
+    const auto update_vblank = [](VideoOutPort& port) {
+        std::scoped_lock lock{port.vo_mutex};
+
+        for (auto event : port.vblank_events) {
+            auto equeue = Kernel::GetEqueue(event);
+            if (equeue != nullptr) {
+                equeue->TriggerEvent(
+                    static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                    Kernel::OrbisKernelEvent::Filter::VideoOut,
+                    reinterpret_cast<void*>(
+                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
+                        (port.vblank_status.count << 16)));
+            }
+        }
+
+        port.vblank_status.count++;
+        port.vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        port.vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        port.vblank_cv.notify_all();
+    };
+
     while (!token.stop_requested()) {
         timer.Start();
 
@@ -382,29 +440,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
         }
 
-        {
-            // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
-            std::scoped_lock lock{main_port.vo_mutex};
-
-            // Trigger flip events for the port
-            for (auto event : main_port.vblank_events) {
-                auto equeue = Kernel::GetEqueue(event);
-                if (equeue != nullptr) {
-                    equeue->TriggerEvent(
-                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
-                        Kernel::OrbisKernelEvent::Filter::VideoOut,
-                        reinterpret_cast<void*>(
-                            static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
-                            (vblank_status.count << 16)));
-                }
-            }
-
-            // Update vblank status
-            vblank_status.count++;
-            vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-            vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
-            main_port.vblank_cv.notify_all();
-        }
+        update_vblank(main_port);
+        update_vblank(aux_social_port);
 
         timer.End();
     }

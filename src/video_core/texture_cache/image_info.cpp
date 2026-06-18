@@ -24,6 +24,7 @@ static vk::Format ConvertPixelFormat(const VideoOutFormat format) {
     // Remaining formats are mapped to RGBA for internal consistency and changed to BGRA in the
     // frame image view.
     case VideoOutFormat::A8R8G8B8Srgb:
+    case VideoOutFormat::Ycbcr420Bt709:
         return vk::Format::eR8G8B8A8Srgb;
     case VideoOutFormat::A2R10G10B10:
     case VideoOutFormat::A2R10G10B10Srgb:

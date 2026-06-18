@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+
 #include "common/logging/log.h"
 #include "core/libraries/error_codes.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/vr_tracker/vr_tracker.h"
@@ -135,7 +138,13 @@ s32 PS4_SYSV_ABI sceVrTrackerInit(const OrbisVrTrackerInitParam* param) {
     g_work_size = param->work_memory_size;
 
     // All initialization checks passed.
-    LOG_WARNING(Lib_VrTracker, "PSVR headsets are not supported yet");
+    const bool openxr_available = Libraries::Hmd::OpenXR::Initialize();
+    if (Libraries::Hmd::OpenXR::IsEnabled()) {
+        LOG_INFO(Lib_VrTracker, "OpenXR-backed VR tracker emulation enabled{}",
+                 openxr_available ? "" : "; waiting for runtime/HMD");
+    } else {
+        LOG_WARNING(Lib_VrTracker, "PSVR headsets are not supported yet");
+    }
     g_library_initialized = true;
 
     return ORBIS_OK;
@@ -204,18 +213,90 @@ s32 PS4_SYSV_ABI sceVrTrackerRegisterDeviceInternal(const OrbisVrTrackerDeviceTy
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerCpuProcess(const OrbisVrTrackerCpuProcessParam* param) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
+    if (!g_library_initialized) {
+        return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (param == nullptr || param->size != sizeof(OrbisVrTrackerCpuProcessParam)) {
+        return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+    }
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarningInfo* info) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
+    if (!g_library_initialized) {
+        return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (info == nullptr) {
+        return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+    }
+    std::memset(info, 0, sizeof(OrbisVrTrackerPlayAreaWarningInfo));
+    info->size = sizeof(OrbisVrTrackerPlayAreaWarningInfo);
+    info->is_distance_data_valid = true;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param,
                                        OrbisVrTrackerResultData* result) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
+    if (!g_library_initialized) {
+        return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (param == nullptr || result == nullptr ||
+        param->size != sizeof(OrbisVrTrackerGetResultParam)) {
+        return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+    }
+    if (param->handle != g_hmd_handle && param->handle != g_pad_handle &&
+        param->handle != g_move_handle && param->handle != g_gun_handle) {
+        return ORBIS_VR_TRACKER_ERROR_INVALID_DEVICE_HANDLE;
+    }
+
+    std::memset(result, 0, sizeof(OrbisVrTrackerResultData));
+    result->handle = param->handle;
+    result->timestamp = Libraries::Kernel::sceKernelGetProcessTime();
+    result->device_timestamp = result->timestamp;
+    result->recalibrate_necessity = ORBIS_VR_TRACKER_RECALIBRATE_NECESSITY_NOTHING;
+    result->playarea_brightness_risk = ORBIS_VR_TRACKER_PLAYAREA_BRIGHTNESS_RISK_LOW;
+    result->status = ORBIS_VR_TRACKER_STATUS_TRACKING;
+    result->position_quality = ORBIS_VR_TRACKER_QUALITY_FULL;
+    result->orientation_quality = ORBIS_VR_TRACKER_QUALITY_FULL;
+    result->camera_orientation_w = 1.0f;
+    result->user_frame_number = param->user_frame_number;
+    result->led_adjustment_status = ORBIS_VR_TRACKER_LED_ADJUSTMENT_NOT_USED;
+
+    if (param->handle == g_hmd_handle) {
+        const auto xr_state = Libraries::Hmd::OpenXR::GetState();
+        result->connected = xr_state.enabled ? 1 : 0;
+        if (!xr_state.enabled) {
+            result->status = ORBIS_VR_TRACKER_STATUS_NOT_TRACKING;
+            result->position_quality = ORBIS_VR_TRACKER_QUALITY_NONE;
+            result->orientation_quality = ORBIS_VR_TRACKER_QUALITY_NONE;
+            return ORBIS_OK;
+        }
+
+        auto write_pose = [](OrbisVrTrackerPoseData& dst,
+                             const Libraries::Hmd::OpenXR::Pose& src) {
+            dst.position_x = src.position_x;
+            dst.position_y = src.position_y;
+            dst.position_z = src.position_z;
+            dst.orientation_x = src.orientation_x;
+            dst.orientation_y = src.orientation_y;
+            dst.orientation_z = src.orientation_z;
+            dst.orientation_w = src.orientation_w;
+        };
+
+        write_pose(result->hmd_info.device_pose, xr_state.head_pose);
+        write_pose(result->hmd_info.head_pose, xr_state.head_pose);
+        write_pose(result->hmd_info.left_eye_pose, xr_state.left_eye_pose);
+        write_pose(result->hmd_info.right_eye_pose, xr_state.right_eye_pose);
+        result->hmd_info.rear_tracking_status = ORBIS_VR_TRACKER_REAR_TRACKING_READY;
+        result->hmd_info.sensor_read_system_timestamp = result->timestamp;
+    } else {
+        result->connected = 1;
+        result->pad_info.device_pose.orientation_w = 1.0f;
+    }
+
     return ORBIS_OK;
 }
 
@@ -232,9 +313,12 @@ s32 PS4_SYSV_ABI sceVrTrackerGetTime(u64* time) {
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuSubmit(const OrbisVrTrackerGpuSubmitParam* param) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        return ORBIS_OK;
     }
 
     // Impossible to submit valid data here since sceCameraGetFrameData returns an error.
@@ -242,7 +326,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuSubmit(const OrbisVrTrackerGpuSubmitParam* param
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuWait(const OrbisVrTrackerGpuWaitParam* param) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -250,14 +334,21 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuWait(const OrbisVrTrackerGpuWaitParam* param) {
         return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
     }
 
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        return ORBIS_OK;
+    }
+
     // Impossible to perform GPU submits
     return ORBIS_VR_TRACKER_ERROR_NOT_EXECUTE_GPU_SUBMIT;
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuWaitAndCpuProcess() {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (Libraries::Hmd::OpenXR::GetState().enabled) {
+        return ORBIS_OK;
     }
 
     // Impossible to perform GPU submits
@@ -283,8 +374,9 @@ s32 PS4_SYSV_ABI sceVrTrackerRecalibrate(const OrbisVrTrackerRecalibrateParam* p
     OrbisVrTrackerDeviceType device_type = param->device_type;
     switch (device_type) {
     case OrbisVrTrackerDeviceType::ORBIS_VR_TRACKER_DEVICE_HMD: {
-        // Seems like the lack of a connected hmd results in this?
-        return ORBIS_VR_TRACKER_ERROR_DEVICE_NOT_REGISTERED;
+        if (g_hmd_handle == -1 || !Libraries::Hmd::OpenXR::GetState().enabled) {
+            return ORBIS_VR_TRACKER_ERROR_DEVICE_NOT_REGISTERED;
+        }
         break;
     }
     case OrbisVrTrackerDeviceType::ORBIS_VR_TRACKER_DEVICE_DUALSHOCK4: {
@@ -362,7 +454,13 @@ s32 PS4_SYSV_ABI sceVrTrackerSetRestingMode() {
 
 s32 PS4_SYSV_ABI
 sceVrTrackerUpdateMotionSensorData(const OrbisVrTrackerUpdateMotionSensorDataParam* param) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_DEBUG(Lib_VrTracker, "called");
+    if (!g_library_initialized) {
+        return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
+    }
+    if (param == nullptr || param->size != sizeof(OrbisVrTrackerUpdateMotionSensorDataParam)) {
+        return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+    }
     return ORBIS_OK;
 }
 
@@ -471,6 +569,7 @@ s32 PS4_SYSV_ABI sceVrTrackerTerm() {
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
+    Libraries::Hmd::OpenXR::Shutdown();
     g_library_initialized = false;
     return ORBIS_OK;
 }

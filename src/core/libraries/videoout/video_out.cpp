@@ -13,11 +13,15 @@
 #include "core/platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
+#include <atomic>
+
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 
 namespace Libraries::VideoOut {
 
 static std::unique_ptr<VideoOutDriver> driver;
+static std::atomic<u32> submit_flip_log_count{0};
+static std::atomic<u32> submit_eop_flip_log_count{0};
 
 void PS4_SYSV_ABI sceVideoOutSetBufferAttribute(BufferAttribute* attribute, PixelFormat pixelFormat,
                                                 u32 tilingMode, u32 aspectRatio, u32 width,
@@ -173,8 +177,14 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
         return ORBIS_VIDEO_OUT_ERROR_INVALID_INDEX;
     }
 
-    LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex, flipMode,
-              flipArg);
+    if (submit_flip_log_count.fetch_add(1, std::memory_order_relaxed) < 128) {
+        LOG_INFO(Lib_VideoOut, "SubmitFlip: handle = {}, bufferIndex = {}, flipMode = {}, "
+                               "flipArg = {}, registeredBuffers = {}",
+                 handle, bufferIndex, flipMode, flipArg, port->NumRegisteredBuffers());
+    } else {
+        LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex,
+                  flipMode, flipArg);
+    }
 
     if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
@@ -298,7 +308,11 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, SceVideoOutResolutio
 s32 PS4_SYSV_ABI sceVideoOutOpen(Libraries::UserService::OrbisUserServiceUserId userId, s32 busType,
                                  s32 index, const void* param) {
     LOG_INFO(Lib_VideoOut, "userId = {}, busType = {}, index = {}", userId, busType, index);
-    ASSERT(busType == SCE_VIDEO_OUT_BUS_TYPE_MAIN);
+    if (busType != SCE_VIDEO_OUT_BUS_TYPE_MAIN &&
+        busType != SCE_VIDEO_OUT_BUS_TYPE_AUX_SOCIAL_SCREEN &&
+        busType != SCE_VIDEO_OUT_BUS_TYPE_AUX_GAME_LIVE_STREAMING) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
 
     if (index != 0) {
         LOG_ERROR(Lib_VideoOut, "Index != 0");
@@ -306,7 +320,7 @@ s32 PS4_SYSV_ABI sceVideoOutOpen(Libraries::UserService::OrbisUserServiceUserId 
     }
 
     auto* params = reinterpret_cast<const ServiceThreadParams*>(param);
-    int handle = driver->Open(params);
+    int handle = driver->Open(busType, params);
 
     if (handle < 0) {
         LOG_ERROR(Lib_VideoOut, "All available handles are open");
@@ -346,6 +360,12 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
     auto* port = driver->GetPort(handle);
     if (!port) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+
+    if (submit_eop_flip_log_count.fetch_add(1, std::memory_order_relaxed) < 128) {
+        LOG_INFO(Lib_VideoOut, "SubmitEopFlip: handle = {}, buf_id = {}, mode = {}, "
+                               "flip_arg = {}, registeredBuffers = {}",
+                 handle, buf_id, mode, flip_arg, port->NumRegisteredBuffers());
     }
 
     Platform::IrqC::Instance()->RegisterOnce(

@@ -678,6 +678,8 @@ set(VR_LIBS  src/core/libraries/hmd/hmd.cpp
              src/core/libraries/hmd/hmd_reprojection.cpp
              src/core/libraries/hmd/hmd_distortion.cpp
              src/core/libraries/hmd/hmd.h
+             src/core/libraries/hmd/openxr_bridge.cpp
+             src/core/libraries/hmd/openxr_bridge.h
              src/core/libraries/hmd/hmd_setup_dialog.cpp
              src/core/libraries/hmd/hmd_setup_dialog.h
              src/core/libraries/vr_tracker/vr_tracker.cpp
@@ -1193,6 +1195,14 @@ target_link_libraries(shadps4 PRIVATE magic_enum::magic_enum fmt::fmt toml11::to
 target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAllocator LibAtrac9 sirit Vulkan::Headers xxHash::xxhash Zydis::Zydis glslang::glslang SDL3::SDL3 pugixml::pugixml)
 target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
 target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
+
+find_library(SHADVR_OPENXR_LOADER openxr_loader)
+if (SHADVR_OPENXR_LOADER)
+    target_compile_definitions(shadps4 PRIVATE SHADVR_ENABLE_OPENXR=1)
+    target_link_libraries(shadps4 PRIVATE ${SHADVR_OPENXR_LOADER})
+else()
+    message(WARNING "OpenXR loader was not found; SHADVR_OPENXR will be disabled")
+endif()
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
     target_link_libraries(shadps4 PRIVATE "/usr/lib/libusb.so")

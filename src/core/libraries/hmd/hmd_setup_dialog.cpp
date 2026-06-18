@@ -6,27 +6,64 @@
 #include "core/libraries/error_codes.h"
 #include "core/libraries/hmd/hmd_setup_dialog.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/system/commondialog.h"
+#include "magic_enum/magic_enum.hpp"
 
 namespace Libraries::HmdSetupDialog {
 
+static auto g_status = Libraries::CommonDialog::Status::NONE;
+
 s32 PS4_SYSV_ABI sceHmdSetupDialogInitialize() {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
+    LOG_INFO(Lib_HmdSetupDialog, "Initialize called status={}",
+             magic_enum::enum_name(g_status));
+    if (g_status != Libraries::CommonDialog::Status::NONE) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::ALREADY_INITIALIZED);
+    }
+    if (!Libraries::CommonDialog::g_isInitialized) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::NOT_SYSTEM_INITIALIZED);
+    }
+    if (Libraries::CommonDialog::g_isUsed) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::BUSY);
+    }
+    g_status = Libraries::CommonDialog::Status::INITIALIZED;
+    Libraries::CommonDialog::g_isUsed = true;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdSetupDialogClose() {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
+    LOG_INFO(Lib_HmdSetupDialog, "Close called status={}", magic_enum::enum_name(g_status));
+    if (g_status != Libraries::CommonDialog::Status::RUNNING &&
+        g_status != Libraries::CommonDialog::Status::FINISHED) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::NOT_RUNNING);
+    }
+    g_status = Libraries::CommonDialog::Status::FINISHED;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdSetupDialogOpen(const OrbisHmdSetupDialogParam* param) {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
+    LOG_INFO(Lib_HmdSetupDialog, "called param = {}, status = {}",
+             static_cast<const void*>(param), magic_enum::enum_name(g_status));
+    if (g_status != Libraries::CommonDialog::Status::INITIALIZED &&
+        g_status != Libraries::CommonDialog::Status::FINISHED) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::INVALID_STATE);
+    }
+    if (param == nullptr) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::ARG_NULL);
+    }
     // On real hardware, a dialog would show up telling the user to connect a PSVR headset.
+    g_status = Libraries::CommonDialog::Status::FINISHED;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdSetupDialogGetResult(OrbisHmdSetupDialogResult* result) {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
+    LOG_INFO(Lib_HmdSetupDialog, "GetResult called status={}", magic_enum::enum_name(g_status));
+    if (result == nullptr) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::ARG_NULL);
+    }
+    if (g_status != Libraries::CommonDialog::Status::FINISHED) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::NOT_FINISHED);
+    }
+    std::memset(result, 0, sizeof(OrbisHmdSetupDialogResult));
     // Simulates behavior of user pressing circle to cancel the dialog.
     // Result::OK would mean a headset was connected.
     result->result = Libraries::CommonDialog::Result::OK;
@@ -34,17 +71,30 @@ s32 PS4_SYSV_ABI sceHmdSetupDialogGetResult(OrbisHmdSetupDialogResult* result) {
 }
 
 Libraries::CommonDialog::Status PS4_SYSV_ABI sceHmdSetupDialogUpdateStatus() {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
-    return Libraries::CommonDialog::Status::FINISHED;
+    LOG_INFO(Lib_HmdSetupDialog, "UpdateStatus called status={}",
+             magic_enum::enum_name(g_status));
+    if (g_status == Libraries::CommonDialog::Status::RUNNING) {
+        g_status = Libraries::CommonDialog::Status::FINISHED;
+    }
+    return g_status;
 }
 
 Libraries::CommonDialog::Status PS4_SYSV_ABI sceHmdSetupDialogGetStatus() {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
-    return Libraries::CommonDialog::Status::FINISHED;
+    LOG_INFO(Lib_HmdSetupDialog, "GetStatus called status={}", magic_enum::enum_name(g_status));
+    return g_status;
 }
 
 s32 PS4_SYSV_ABI sceHmdSetupDialogTerminate() {
-    LOG_ERROR(Lib_HmdSetupDialog, "(STUBBED) called");
+    LOG_INFO(Lib_HmdSetupDialog, "Terminate called status={}",
+             magic_enum::enum_name(g_status));
+    if (g_status == Libraries::CommonDialog::Status::RUNNING) {
+        sceHmdSetupDialogClose();
+    }
+    if (g_status == Libraries::CommonDialog::Status::NONE) {
+        return static_cast<s32>(Libraries::CommonDialog::Error::NOT_INITIALIZED);
+    }
+    g_status = Libraries::CommonDialog::Status::NONE;
+    Libraries::CommonDialog::g_isUsed = false;
     return ORBIS_OK;
 }
 

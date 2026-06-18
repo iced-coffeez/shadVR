@@ -6,6 +6,7 @@
 #include "core/libraries/error_codes.h"
 #include "core/libraries/hmd/hmd.h"
 #include "core/libraries/hmd/hmd_error.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 
@@ -16,6 +17,19 @@ static s32 g_firmware_version = 0;
 static s32 g_internal_handle = 0;
 static Libraries::UserService::OrbisUserServiceUserId g_user_id = -1;
 
+static void FillDeviceInformation(OrbisHmdDeviceInformation* info) {
+    memset(info, 0, sizeof(OrbisHmdDeviceInformation));
+    const auto xr_state = OpenXR::GetState();
+    info->status = xr_state.enabled ? OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_READY
+                                    : OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
+    info->user_id = g_user_id;
+    if (xr_state.enabled) {
+        info->device_info.panel_resolution.width = xr_state.recommended_width * 2;
+        info->device_info.panel_resolution.height = xr_state.recommended_height;
+        info->hmu_mount = 1;
+    }
+}
+
 s32 PS4_SYSV_ABI sceHmdInitialize(const OrbisHmdInitializeParam* param) {
     if (g_library_initialized) {
         return ORBIS_HMD_ERROR_ALREADY_INITIALIZED;
@@ -23,7 +37,13 @@ s32 PS4_SYSV_ABI sceHmdInitialize(const OrbisHmdInitializeParam* param) {
     if (param == nullptr) {
         return ORBIS_HMD_ERROR_PARAMETER_NULL;
     }
-    LOG_WARNING(Lib_Hmd, "PSVR headsets are not supported yet");
+    const bool openxr_available = OpenXR::Initialize();
+    if (OpenXR::IsEnabled()) {
+        LOG_INFO(Lib_Hmd, "OpenXR-backed PSVR HMD emulation enabled{}",
+                 openxr_available ? "" : "; waiting for runtime/HMD");
+    } else {
+        LOG_WARNING(Lib_Hmd, "PSVR headsets are not supported yet");
+    }
     if (param->reserved0 != nullptr) {
         sceHmdDistortionInitialize(param->reserved0);
     }
@@ -38,7 +58,13 @@ s32 PS4_SYSV_ABI sceHmdInitialize315(const OrbisHmdInitializeParam* param) {
     if (param == nullptr) {
         return ORBIS_HMD_ERROR_PARAMETER_NULL;
     }
-    LOG_WARNING(Lib_Hmd, "PSVR headsets are not supported yet");
+    const bool openxr_available = OpenXR::Initialize();
+    if (OpenXR::IsEnabled()) {
+        LOG_INFO(Lib_Hmd, "OpenXR-backed PSVR HMD emulation enabled{}",
+                 openxr_available ? "" : "; waiting for runtime/HMD");
+    } else {
+        LOG_WARNING(Lib_Hmd, "PSVR headsets are not supported yet");
+    }
     g_library_initialized = true;
     return ORBIS_OK;
 }
@@ -76,7 +102,7 @@ s32 PS4_SYSV_ABI sceHmdGet2DEyeOffset(s32 handle, OrbisHmdEyeOffset* left_offset
     if (handle != g_internal_handle) {
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
     }
-    if (g_firmware_version >= Common::ElfInfo::FW_450) {
+    if (g_firmware_version >= Common::ElfInfo::FW_450 && !OpenXR::GetState().enabled) {
         // Due to some faulty in-library checks, a missing headset results in this error
         // instead of the expected ORBIS_HMD_ERROR_DEVICE_DISCONNECTED error.
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
@@ -105,7 +131,7 @@ s32 PS4_SYSV_ABI sceHmdGetAssyError(void* data) {
         return ORBIS_HMD_ERROR_NOT_INITIALIZED;
     }
 
-    return ORBIS_HMD_ERROR_DEVICE_DISCONNECTED;
+    return OpenXR::GetState().enabled ? ORBIS_OK : ORBIS_HMD_ERROR_DEVICE_DISCONNECTED;
 }
 
 s32 PS4_SYSV_ABI sceHmdGetDeviceInformation(OrbisHmdDeviceInformation* info) {
@@ -117,9 +143,7 @@ s32 PS4_SYSV_ABI sceHmdGetDeviceInformation(OrbisHmdDeviceInformation* info) {
         return ORBIS_HMD_ERROR_NOT_INITIALIZED;
     }
 
-    memset(info, 0, sizeof(OrbisHmdDeviceInformation));
-    info->status = OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
-    info->user_id = g_user_id;
+    FillDeviceInformation(info);
     return ORBIS_OK;
 }
 
@@ -128,7 +152,7 @@ s32 PS4_SYSV_ABI sceHmdGetDeviceInformationByHandle(s32 handle, OrbisHmdDeviceIn
     if (handle != g_internal_handle) {
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
     }
-    if (g_firmware_version >= Common::ElfInfo::FW_450) {
+    if (g_firmware_version >= Common::ElfInfo::FW_450 && !OpenXR::GetState().enabled) {
         // Due to some faulty in-library checks, a missing headset results in this error
         // instead of the expected ORBIS_HMD_ERROR_DEVICE_DISCONNECTED error.
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
@@ -140,9 +164,7 @@ s32 PS4_SYSV_ABI sceHmdGetDeviceInformationByHandle(s32 handle, OrbisHmdDeviceIn
         return ORBIS_HMD_ERROR_NOT_INITIALIZED;
     }
 
-    memset(info, 0, sizeof(OrbisHmdDeviceInformation));
-    info->status = OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
-    info->user_id = g_user_id;
+    FillDeviceInformation(info);
     return ORBIS_OK;
 }
 
@@ -154,7 +176,7 @@ s32 PS4_SYSV_ABI sceHmdGetFieldOfView(s32 handle, OrbisHmdFieldOfView* field_of_
     if (handle != g_internal_handle) {
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
     }
-    if (g_firmware_version >= Common::ElfInfo::FW_450) {
+    if (g_firmware_version >= Common::ElfInfo::FW_450 && !OpenXR::GetState().enabled) {
         // Due to some faulty in-library checks, a missing headset results in this error
         // instead of the expected ORBIS_HMD_ERROR_DEVICE_DISCONNECTED error.
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
@@ -163,15 +185,15 @@ s32 PS4_SYSV_ABI sceHmdGetFieldOfView(s32 handle, OrbisHmdFieldOfView* field_of_
         return ORBIS_HMD_ERROR_NOT_INITIALIZED;
     }
 
-    // These values are a hardcoded return when a headset is connected.
-    // Leaving this here for future developers.
-    // field_of_view->tan_out = 1.20743;
-    // field_of_view->tan_in = 1.181346;
-    // field_of_view->tan_top = 1.262872;
-    // field_of_view->tan_bottom = 1.262872;
+    if (!OpenXR::GetState().enabled) {
+        return ORBIS_HMD_ERROR_HANDLE_INVALID;
+    }
 
-    // Fails internally due to some internal library checks that break without a connected headset.
-    return ORBIS_HMD_ERROR_HANDLE_INVALID;
+    field_of_view->tan_out = 1.20743f;
+    field_of_view->tan_in = 1.181346f;
+    field_of_view->tan_top = 1.262872f;
+    field_of_view->tan_bottom = 1.262872f;
+    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceHmdGetInertialSensorData(s32 handle, void* data, s32 unk) {
@@ -182,13 +204,13 @@ s32 PS4_SYSV_ABI sceHmdGetInertialSensorData(s32 handle, void* data, s32 unk) {
     if (handle != g_internal_handle) {
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
     }
-    if (g_firmware_version >= Common::ElfInfo::FW_450) {
+    if (g_firmware_version >= Common::ElfInfo::FW_450 && !OpenXR::GetState().enabled) {
         // Due to some faulty in-library checks, a missing headset results in this error
         // instead of the expected ORBIS_HMD_ERROR_DEVICE_DISCONNECTED error.
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
     }
 
-    return ORBIS_HMD_ERROR_DEVICE_DISCONNECTED;
+    return OpenXR::GetState().enabled ? ORBIS_OK : ORBIS_HMD_ERROR_DEVICE_DISCONNECTED;
 }
 
 s32 PS4_SYSV_ABI sceHmdClose(s32 handle) {
@@ -211,6 +233,7 @@ s32 PS4_SYSV_ABI sceHmdTerminate() {
         return ORBIS_HMD_ERROR_NOT_INITIALIZED;
     }
     sceHmdDistortionTerminate();
+    OpenXR::Shutdown();
     g_library_initialized = false;
     return ORBIS_OK;
 }
@@ -420,8 +443,8 @@ s32 PS4_SYSV_ABI sceHmdInternalGetDeviceStatus(OrbisHmdDeviceStatus* status) {
     if (status == nullptr) {
         return ORBIS_HMD_ERROR_PARAMETER_NULL;
     }
-    // Internal function fails with error DEVICE_DISCONNECTED
-    *status = OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
+    *status = OpenXR::GetState().enabled ? OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_READY
+                                           : OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
     return ORBIS_OK;
 }
 
@@ -568,7 +591,7 @@ s32 PS4_SYSV_ABI sceHmdInternalMmapGetSensorCalibrationData() {
 s32 PS4_SYSV_ABI sceHmdInternalMmapIsConnect() {
     LOG_DEBUG(Lib_Hmd, "called");
     // Returns 0 when device is disconnected.
-    return 0;
+    return OpenXR::GetState().enabled ? 1 : 0;
 }
 
 s32 PS4_SYSV_ABI sceHmdInternalPushVr2dData() {
@@ -798,6 +821,9 @@ s32 PS4_SYSV_ABI Func_69383B2B4E3AEABF(s32 handle, void* data, s32 unk) {
     }
     if (handle != g_internal_handle) {
         return ORBIS_HMD_ERROR_HANDLE_INVALID;
+    }
+    if (OpenXR::GetState().enabled) {
+        return ORBIS_OK;
     }
     if (g_firmware_version >= Common::ElfInfo::FW_450) {
         // Due to some faulty in-library checks, a missing headset results in this error
