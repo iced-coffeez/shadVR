@@ -13,6 +13,7 @@
 #include "pad.h"
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 
 namespace Libraries::Pad {
@@ -41,6 +42,7 @@ static bool g_initialized = false;
 static u64 pad_handle_counter = 1;
 static std::unordered_map<HandleKey, s32, HandleKeyHash> pad_handle_map{};
 static std::unordered_map<s32, GameController*> handle_to_controller_map{};
+static std::atomic<u32> g_pad_tracker_log_count = 0;
 
 int PS4_SYSV_ABI scePadClose(s32 handle) {
     LOG_WARNING(Lib_Pad, "called, handle: {}", handle);
@@ -516,7 +518,12 @@ int PS4_SYSV_ABI scePadReadExt() {
 }
 
 int PS4_SYSV_ABI scePadReadForTracker() {
-    LOG_ERROR(Lib_Pad, "(STUBBED) called");
+    const u32 log_count = g_pad_tracker_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (log_count < 64) {
+        LOG_INFO(Lib_Pad, "scePadReadForTracker accepted with stub ABI");
+    } else {
+        LOG_DEBUG(Lib_Pad, "scePadReadForTracker accepted with stub ABI");
+    }
     return ORBIS_OK;
 }
 
@@ -668,7 +675,11 @@ int PS4_SYSV_ABI scePadSetLightBarBlinking() {
 }
 
 int PS4_SYSV_ABI scePadSetLightBarForTracker(s32 handle, const OrbisPadLightBarParam* pParam) {
-    LOG_INFO(Lib_Pad, "called, r: {} g: {} b: {}", pParam->r, pParam->g, pParam->b);
+    if (pParam == nullptr) {
+        return ORBIS_PAD_ERROR_INVALID_ARG;
+    }
+    LOG_INFO(Lib_Pad, "scePadSetLightBarForTracker: handle={}, r={} g={} b={}", handle, pParam->r,
+             pParam->g, pParam->b);
     auto it = handle_to_controller_map.find(handle);
     if (it == handle_to_controller_map.end()) {
         return ORBIS_PAD_ERROR_INVALID_HANDLE;
@@ -711,7 +722,10 @@ int PS4_SYSV_ABI scePadSetShareButtonMaskForRemotePlay() {
 }
 
 int PS4_SYSV_ABI scePadSetTiltCorrectionState(s32 handle, bool bEnable) {
-    LOG_ERROR(Lib_Pad, "(STUBBED) called");
+    LOG_INFO(Lib_Pad, "scePadSetTiltCorrectionState: handle={}, enabled={}", handle, bEnable);
+    if (!handle_to_controller_map.contains(handle)) {
+        return ORBIS_PAD_ERROR_INVALID_HANDLE;
+    }
     return ORBIS_OK;
 }
 
@@ -741,7 +755,7 @@ int PS4_SYSV_ABI scePadSetVibrationForce() {
 }
 
 int PS4_SYSV_ABI scePadSetVrTrackingMode() {
-    LOG_ERROR(Lib_Pad, "(STUBBED) called");
+    LOG_INFO(Lib_Pad, "scePadSetVrTrackingMode accepted with stub ABI");
     return ORBIS_OK;
 }
 

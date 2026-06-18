@@ -863,7 +863,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     return frame;
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+void Presenter::Present(Frame* frame, bool is_reusing_frame, bool submit_to_hmd) {
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
@@ -940,7 +940,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             },
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -958,9 +958,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
 
         bool swapchain_copied_for_screenshot = false;
 
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                               vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+        cmdbuf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eColorAttachmentOutput,
+            vk::PipelineStageFlagBits::eColorAttachmentOutput |
+                vk::PipelineStageFlagBits::eFragmentShader,
+            vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
 
         { // Draw the game
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{0.0f});
@@ -1109,9 +1111,24 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         }
     }
 
-    Libraries::Hmd::OpenXR::PumpFrame(
-        reinterpret_cast<void*>(static_cast<VkImage>(frame->image)), frame->width, frame->height,
-        static_cast<u32>(swapchain.GetSurfaceFormat().format));
+    while (true) {
+        const vk::Result result = instance.GetDevice().waitForFences(
+            frame->present_done, false, std::numeric_limits<u64>::max());
+        if (result == vk::Result::eSuccess) {
+            break;
+        }
+        if (result == vk::Result::eTimeout) {
+            continue;
+        }
+        ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
+                   "Device lost during waiting for OpenXR frame handoff");
+    }
+
+    if (submit_to_hmd) {
+        Libraries::Hmd::OpenXR::PumpFrame(
+            reinterpret_cast<void*>(static_cast<VkImage>(frame->image)), frame->width,
+            frame->height, static_cast<u32>(swapchain.GetSurfaceFormat().format));
+    }
 
     free_frame();
     if (!is_reusing_frame) {

@@ -274,8 +274,10 @@ void VideoOutDriver::Flip(const Request& req) {
     // Update HDR status before presenting.
     presenter->SetHDR(req.port->is_hdr);
 
-    // Present the frame.
-    presenter->Present(req.frame);
+    // Only real main-port frames should refresh OpenXR. Aux/social and blank flips can otherwise
+    // overwrite the headset source with black while the reprojection path is bootstrapping.
+    const bool submit_to_hmd = req.port == &main_port && req.index != -1;
+    presenter->Present(req.frame, false, submit_to_hmd);
 
     // Update flip status.
     auto* port = req.port;
@@ -316,7 +318,7 @@ void VideoOutDriver::Flip(const Request& req) {
 
 void VideoOutDriver::DrawBlankFrame() {
     const auto empty_frame = presenter->PrepareBlankFrame(false);
-    presenter->Present(empty_frame);
+    presenter->Present(empty_frame, false, false);
 }
 
 void VideoOutDriver::DrawLastFrame() {

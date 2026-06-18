@@ -97,7 +97,7 @@ public:
 
     Frame* PrepareBlankFrame(bool present_thread);
 
-    void Present(Frame* frame, bool is_reusing_frame = false);
+    void Present(Frame* frame, bool is_reusing_frame = false, bool submit_to_hmd = true);
     Frame* PrepareLastFrame();
 
 private:

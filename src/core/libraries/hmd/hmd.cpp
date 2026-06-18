@@ -3,6 +3,7 @@
 
 #include "common/elf_info.h"
 #include "common/logging/log.h"
+#include "core/user_settings.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/hmd/hmd.h"
 #include "core/libraries/hmd/hmd_error.h"
@@ -10,23 +11,37 @@
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 
+#include <atomic>
+
 namespace Libraries::Hmd {
 
 static bool g_library_initialized = false;
 static s32 g_firmware_version = 0;
 static s32 g_internal_handle = 0;
 static Libraries::UserService::OrbisUserServiceUserId g_user_id = -1;
+static std::atomic<u32> g_hmd_status_log_count{0};
 
 static void FillDeviceInformation(OrbisHmdDeviceInformation* info) {
     memset(info, 0, sizeof(OrbisHmdDeviceInformation));
     const auto xr_state = OpenXR::GetState();
     info->status = xr_state.enabled ? OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_READY
                                     : OrbisHmdDeviceStatus::ORBIS_HMD_DEVICE_STATUS_NOT_DETECTED;
-    info->user_id = g_user_id;
+    info->user_id = g_user_id != Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID
+                        ? g_user_id
+                        : UserManagement.GetDefaultUser().user_id;
     if (xr_state.enabled) {
         info->device_info.panel_resolution.width = xr_state.recommended_width * 2;
         info->device_info.panel_resolution.height = xr_state.recommended_height;
         info->hmu_mount = 1;
+    }
+    if (g_hmd_status_log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LOG_INFO(Lib_Hmd,
+                 "HMD device info: enabled={}, available={}, ready={}, running={}, status={}, "
+                 "user={}, panel={}x{}, hmu_mount={}",
+                 xr_state.enabled, xr_state.available, xr_state.session_ready,
+                 xr_state.session_running, static_cast<u32>(info->status), info->user_id,
+                 info->device_info.panel_resolution.width,
+                 info->device_info.panel_resolution.height, info->hmu_mount);
     }
 }
 
@@ -90,6 +105,8 @@ s32 PS4_SYSV_ABI sceHmdOpen(Libraries::UserService::OrbisUserServiceUserId user_
     // Internal libSceVrTracker logic requires this handle to be different from other devices.
     g_user_id = user_id;
     g_internal_handle = 0xf000000;
+    LOG_INFO(Lib_Hmd, "sceHmdOpen: user_id={}, type={}, index={}, handle={}", user_id, type,
+             index, g_internal_handle);
     return g_internal_handle;
 }
 
@@ -193,6 +210,11 @@ s32 PS4_SYSV_ABI sceHmdGetFieldOfView(s32 handle, OrbisHmdFieldOfView* field_of_
     field_of_view->tan_in = 1.181346f;
     field_of_view->tan_top = 1.262872f;
     field_of_view->tan_bottom = 1.262872f;
+    if (g_hmd_status_log_count.load(std::memory_order_relaxed) < 64) {
+        LOG_INFO(Lib_Hmd, "sceHmdGetFieldOfView: handle={}, tan=[{}, {}, {}, {}]", handle,
+                 field_of_view->tan_out, field_of_view->tan_in, field_of_view->tan_top,
+                 field_of_view->tan_bottom);
+    }
     return ORBIS_OK;
 }
 

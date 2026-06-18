@@ -15,6 +15,8 @@
 #include <utility>
 
 #include <thread>
+#include <array>
+#include <chrono>
 #include "SDL3/SDL_camera.h"
 
 namespace Libraries::Camera {
@@ -431,76 +433,174 @@ static void ConvertRGBA8888ToRAW8(const u8* src, u8* dst, int width, int height)
 }
 
 s32 PS4_SYSV_ABI sceCameraGetFrameData(s32 handle, OrbisCameraFrameData* frame_data) {
-    LOG_DEBUG(Lib_Camera, "called");
-    if (handle < 1 || frame_data == nullptr || frame_data->sizeThis > 584) {
+    // FAKE_CAMERA_LED_BLOBS_DIAGNOSTIC
+    // Feed Astro's PSVR tracker fake stereo camera frames with bright LED-like blobs.
+    // Blank frames made the tracker loop forever without reaching sceHmdReprojectionStart.
+    static u64 fake_frame = 0;
+
+    static constexpr int kLevels = ORBIS_CAMERA_MAX_FORMAT_LEVEL_NUM;
+    static constexpr int kDevices = ORBIS_CAMERA_MAX_DEVICE_NUM;
+    static constexpr int kMaxBytes = c_width * c_height * 2;
+
+    static std::array<std::array<u8, kMaxBytes>, kDevices * kLevels> fake_buffers{};
+
+    if (frame_data == nullptr) {
         return ORBIS_CAMERA_ERROR_PARAM;
     }
-    if (Libraries::Hmd::OpenXR::GetState().enabled) {
-        if (!g_library_opened) {
-            return ORBIS_CAMERA_ERROR_NOT_OPEN;
+    if (handle < 1) {
+        return ORBIS_CAMERA_ERROR_PARAM;
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    fake_frame++;
+
+    std::memset(frame_data, 0, sizeof(*frame_data));
+    frame_data->sizeThis = sizeof(*frame_data);
+    frame_data->readMode = 1;
+
+    const int widths[kLevels] = {1280, 640, 320, 160};
+    const int heights[kLevels] = {800, 400, 200, 100};
+
+    auto fill_yuv422 = [](u8* buf, int w, int h) {
+        const int bytes = w * h * 2;
+        for (int i = 0; i + 3 < bytes; i += 4) {
+            buf[i + 0] = 16;   // Y0 black-ish
+            buf[i + 1] = 128;  // U neutral
+            buf[i + 2] = 16;   // Y1 black-ish
+            buf[i + 3] = 128;  // V neutral
         }
-        if (yuv422_buffer1.empty()) {
-            yuv422_buffer1.assign(c_width * c_height * 2, 0x80);
-            yuv422_buffer2.assign(c_width * c_height * 2, 0x80);
+    };
+
+    auto fill_y8 = [](u8* buf, int w, int h) {
+        std::memset(buf, 16, w * h);
+    };
+
+    auto blob = [](u8* buf, int w, int h, int cx, int cy, int r) {
+        for (int y = cy - r; y <= cy + r; y++) {
+            if (y < 0 || y >= h) {
+                continue;
+            }
+            for (int x = cx - r; x <= cx + r; x++) {
+                if (x < 0 || x >= w) {
+                    continue;
+                }
+                const int dx = x - cx;
+                const int dy = y - cy;
+                if (dx * dx + dy * dy > r * r) {
+                    continue;
+                }
+
+                const int px = x & ~1; // YUYV pair alignment
+                if (px + 1 >= w) {
+                    continue;
+                }
+
+                const int idx = (y * w + px) * 2;
+                buf[idx + 0] = 235; // Y0 bright
+                buf[idx + 1] = 128; // U neutral/white
+                buf[idx + 2] = 235; // Y1 bright
+                buf[idx + 3] = 128; // V neutral/white
+            }
         }
+    };
 
-        frame_data->pFramePointerList[0][0] = yuv422_buffer1.data();
-        frame_data->pFramePointerList[1][0] = yuv422_buffer2.data();
-        frame_data->frameSize[0][0] = static_cast<u32>(yuv422_buffer1.size());
-        frame_data->frameSize[1][0] = static_cast<u32>(yuv422_buffer2.size());
-        frame_data->meta.format[0][0] = ORBIS_CAMERA_FORMAT_YUV422;
-        frame_data->meta.format[1][0] = ORBIS_CAMERA_FORMAT_YUV422;
-        return ORBIS_OK;
-    }
-    if (!g_library_opened || !sdl_camera) {
-        return ORBIS_CAMERA_ERROR_NOT_OPEN;
-    }
-    if (EmulatorSettings.GetCameraId() == -1) {
-        return ORBIS_CAMERA_ERROR_NOT_CONNECTED;
-    }
-    Uint64 timestampNS = 0;
-    static SDL_Surface* frame = nullptr;
-    if (frame) { // release previous frame, if it exists
-        SDL_ReleaseCameraFrame(sdl_camera, frame);
-    }
-    frame = SDL_AcquireCameraFrame(sdl_camera, &timestampNS);
+    auto blob_y8 = [](u8* buf, int w, int h, int cx, int cy, int r) {
+        for (int y = cy - r; y <= cy + r; y++) {
+            if (y < 0 || y >= h) {
+                continue;
+            }
+            for (int x = cx - r; x <= cx + r; x++) {
+                if (x < 0 || x >= w) {
+                    continue;
+                }
+                const int dx = x - cx;
+                const int dy = y - cy;
+                if (dx * dx + dy * dy <= r * r) {
+                    buf[y * w + x] = 235;
+                }
+            }
+        }
+    };
 
-    if (!frame) {
-        return ORBIS_CAMERA_ERROR_BUSY;
+    for (int dev = 0; dev < kDevices; dev++) {
+        frame_data->status[dev] = 1;
+        frame_data->meta.frame[dev] = fake_frame;
+        frame_data->meta.timestamp[dev] = fake_frame * 16666;
+        frame_data->meta.deviceTimestamp[dev] = static_cast<u32>(fake_frame);
+
+        for (int level = 0; level < kLevels; level++) {
+            const int w = widths[level];
+            const int h = heights[level];
+            const auto format = [&] {
+                const auto& cfg = dev == 0 ? output_config0 : output_config1;
+                switch (level) {
+                case 0:
+                    return static_cast<u32>(cfg.format.formatLevel0);
+                case 1:
+                    return static_cast<u32>(cfg.format.formatLevel1);
+                case 2:
+                    return static_cast<u32>(cfg.format.formatLevel2);
+                case 3:
+                    return static_cast<u32>(cfg.format.formatLevel3);
+                default:
+                    return static_cast<u32>(ORBIS_CAMERA_FORMAT_YUV422);
+                }
+            }();
+            const bool y8 = level > 0 && format == ORBIS_CAMERA_SCALE_FORMAT_Y8;
+            const int bytes = y8 ? w * h : w * h * 2;
+            auto& buf = fake_buffers[dev * kLevels + level];
+
+            if (y8) {
+                fill_y8(buf.data(), w, h);
+            } else {
+                fill_yuv422(buf.data(), w, h);
+            }
+
+            const int stereo_shift = dev == 0 ? -w / 32 : w / 32;
+            const int cx = w / 2 + stereo_shift;
+            const int cy = h / 2;
+            const int r = h / 42 > 2 ? h / 42 : 2;
+
+            // Rough PSVR-like constellation: headset front LEDs + controller/lightbar-ish blob.
+            if (y8) {
+                blob_y8(buf.data(), w, h, cx - w / 8, cy - h / 10, r);
+                blob_y8(buf.data(), w, h, cx + w / 8, cy - h / 10, r);
+                blob_y8(buf.data(), w, h, cx - w / 14, cy + h / 14, r);
+                blob_y8(buf.data(), w, h, cx + w / 14, cy + h / 14, r);
+                blob_y8(buf.data(), w, h, cx,          cy,          r + 1);
+                blob_y8(buf.data(), w, h, cx,          h * 3 / 4,  r + 2);
+            } else {
+                blob(buf.data(), w, h, cx - w / 8, cy - h / 10, r);
+                blob(buf.data(), w, h, cx + w / 8, cy - h / 10, r);
+                blob(buf.data(), w, h, cx - w / 14, cy + h / 14, r);
+                blob(buf.data(), w, h, cx + w / 14, cy + h / 14, r);
+                blob(buf.data(), w, h, cx,          cy,          r + 1);
+                blob(buf.data(), w, h, cx,          h * 3 / 4,  r + 2);
+            }
+
+            frame_data->framePosition[dev][level].x = 0;
+            frame_data->framePosition[dev][level].y = 0;
+            frame_data->framePosition[dev][level].xSize = w;
+            frame_data->framePosition[dev][level].ySize = h;
+
+            frame_data->frameSize[dev][level] = bytes;
+            frame_data->pFramePointerList[dev][level] = buf.data();
+            frame_data->pFramePointerListGarlic[dev][level] = buf.data();
+
+            frame_data->meta.format[dev][level] = format;
+        }
     }
 
-    switch (output_config0.format.formatLevel0) {
-    case ORBIS_CAMERA_FORMAT_YUV422:
-        frame_data->pFramePointerList[0][0] = frame->pixels;
-        break;
-    case ORBIS_CAMERA_FORMAT_RAW16:
-        ConvertRGBA8888ToRAW16((u8*)frame->pixels, raw16_buffer1.data(), c_width, c_height);
-        frame_data->pFramePointerList[0][0] = raw16_buffer1.data();
-        break;
-    case ORBIS_CAMERA_FORMAT_RAW8:
-        ConvertRGBA8888ToRAW8((u8*)frame->pixels, raw8_buffer1.data(), c_width, c_height);
-        frame_data->pFramePointerList[0][0] = raw8_buffer1.data();
-        break;
-    default:
-        UNREACHABLE();
+    frame_data->meta.metaMode = 1;
+    frame_data->meta.vcounter = fake_frame;
+    frame_data->meta.acceleration_x = 0.0f;
+    frame_data->meta.acceleration_y = 0.0f;
+    frame_data->meta.acceleration_z = 1.0f;
+
+    if ((fake_frame % 60) == 0) {
+        LOG_INFO(Lib_Camera, "FAKE_CAMERA_LED_BLOBS_DIAGNOSTIC frame={}", fake_frame);
     }
-    switch (output_config1.format.formatLevel0) {
-    case ORBIS_CAMERA_FORMAT_YUV422:
-        frame_data->pFramePointerList[1][0] = frame->pixels;
-        break;
-    case ORBIS_CAMERA_FORMAT_RAW16:
-        ConvertRGBA8888ToRAW16((u8*)frame->pixels, raw16_buffer2.data(), c_width, c_height);
-        frame_data->pFramePointerList[1][0] = raw16_buffer2.data();
-        break;
-    case ORBIS_CAMERA_FORMAT_RAW8:
-        ConvertRGBA8888ToRAW8((u8*)frame->pixels, raw8_buffer2.data(), c_width, c_height);
-        frame_data->pFramePointerList[1][0] = raw8_buffer2.data();
-        break;
-    default:
-        UNREACHABLE();
-    }
-    frame_data->meta.format[0][0] = output_config0.format.formatLevel0;
-    frame_data->meta.format[1][0] = output_config1.format.formatLevel0;
+
     return ORBIS_OK;
 }
 

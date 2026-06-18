@@ -230,6 +230,7 @@ s32 PS4_SYSV_ABI sceHmdReprojectionSetOutputMinColor() {
 
 s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd(Kernel::OrbisKernelEqueue eq, s32 id) {
     RegisterUserEvent(end_event, eq, id, "sceHmdReprojectionSetUserEventEnd");
+    TriggerUserEvent(end_event, "sceHmdReprojectionSetUserEventEnd/bootstrap-end");
     return ORBIS_OK;
 }
 

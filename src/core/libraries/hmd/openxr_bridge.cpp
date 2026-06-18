@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -83,6 +84,7 @@ bool g_logged_begin_frame_return = false;
 bool g_logged_locate_views_return = false;
 bool g_logged_rendered_frame = false;
 bool g_logged_end_frame = false;
+bool g_logged_eye_copy_failure = false;
 
 std::vector<XrViewConfigurationView> g_view_configs;
 std::array<SwapchainData, StereoViewCount> g_swapchains;
@@ -105,14 +107,23 @@ std::mutex* g_vk_queue_submit_mutex = nullptr;
 VkCommandPool g_command_pool = VK_NULL_HANDLE;
 VkCommandBuffer g_command_buffer = VK_NULL_HANDLE;
 VkFence g_command_fence = VK_NULL_HANDLE;
+std::mutex g_command_mutex;
 
 // Some PSVR titles stop using normal VideoOut flips after entering reprojection mode. Cache the
 // most recent completed presenter image and keep OpenXR paced from a dedicated thread.
 std::mutex g_source_mutex;
+std::condition_variable g_source_cv;
+VkImage g_mirror_source_image = VK_NULL_HANDLE;
+VkDeviceMemory g_mirror_source_memory = VK_NULL_HANDLE;
+u32 g_mirror_source_width = 0;
+u32 g_mirror_source_height = 0;
+VkFormat g_mirror_source_format = VK_FORMAT_UNDEFINED;
 VkImage g_latest_source_image = VK_NULL_HANDLE;
 u32 g_latest_source_width = 0;
 u32 g_latest_source_height = 0;
 VkFormat g_latest_source_format = VK_FORMAT_UNDEFINED;
+u64 g_source_generation = 0;
+u64 g_consumed_source_generation = 0;
 std::atomic<bool> g_frame_thread_stop{false};
 std::thread g_frame_thread;
 u64 g_submitted_frame_count = 0;
@@ -132,6 +143,213 @@ bool VkSucceeded(VkResult result, const char* call) {
     LOG_WARNING(Lib_Hmd, "OpenXR Vulkan {} failed with result {}", call,
                 static_cast<s32>(result));
     return false;
+}
+
+u32 FindMemoryType(u32 type_bits, VkMemoryPropertyFlags properties) {
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties(
+        g_vk_physical_device, &memory_properties);
+
+    for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0 &&
+            (memory_properties.memoryTypes[i].propertyFlags & properties) == properties) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+void DestroyMirrorSourceImageLocked() {
+    if (g_vk_device != VK_NULL_HANDLE) {
+        if (g_mirror_source_image != VK_NULL_HANDLE) {
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(g_vk_device, g_mirror_source_image,
+                                                          nullptr);
+        }
+        if (g_mirror_source_memory != VK_NULL_HANDLE) {
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(g_vk_device, g_mirror_source_memory,
+                                                        nullptr);
+        }
+    }
+
+    g_mirror_source_image = VK_NULL_HANDLE;
+    g_mirror_source_memory = VK_NULL_HANDLE;
+    g_mirror_source_width = 0;
+    g_mirror_source_height = 0;
+    g_mirror_source_format = VK_FORMAT_UNDEFINED;
+}
+
+bool EnsureMirrorSourceImageLocked(u32 width, u32 height, VkFormat format) {
+    if (g_mirror_source_image != VK_NULL_HANDLE && g_mirror_source_width == width &&
+        g_mirror_source_height == height && g_mirror_source_format == format) {
+        return true;
+    }
+
+    DestroyMirrorSourceImageLocked();
+
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = format;
+    image_info.extent = {width, height, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateImage(
+                         g_vk_device, &image_info, nullptr, &g_mirror_source_image),
+                     "vkCreateImage(mirror source)")) {
+        DestroyMirrorSourceImageLocked();
+        return false;
+    }
+
+    VkMemoryRequirements requirements{};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetImageMemoryRequirements(
+        g_vk_device, g_mirror_source_image, &requirements);
+    const u32 memory_type =
+        FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (memory_type == UINT32_MAX) {
+        LOG_WARNING(Lib_Hmd, "OpenXR could not find device-local memory for mirror source image");
+        DestroyMirrorSourceImageLocked();
+        return false;
+    }
+
+    VkMemoryAllocateInfo allocate_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate_info.allocationSize = requirements.size;
+    allocate_info.memoryTypeIndex = memory_type;
+    if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(
+                         g_vk_device, &allocate_info, nullptr, &g_mirror_source_memory),
+                     "vkAllocateMemory(mirror source)") ||
+        !VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkBindImageMemory(
+                         g_vk_device, g_mirror_source_image, g_mirror_source_memory, 0),
+                     "vkBindImageMemory(mirror source)")) {
+        DestroyMirrorSourceImageLocked();
+        return false;
+    }
+
+    g_mirror_source_width = width;
+    g_mirror_source_height = height;
+    g_mirror_source_format = format;
+    LOG_INFO(Lib_Hmd, "OpenXR mirror source image created: {}x{}, Vulkan format {}", width, height,
+             static_cast<u32>(format));
+    return true;
+}
+
+bool CopyPresenterFrameToMirror(VkImage presenter_image, u32 width, u32 height, VkFormat format) {
+    std::scoped_lock command_lock{g_command_mutex};
+    if (!EnsureMirrorSourceImageLocked(width, height, format)) {
+        return false;
+    }
+
+    const VkImageSubresourceRange range{
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+
+    if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitForFences(
+                         g_vk_device, 1, &g_command_fence, VK_TRUE, UINT64_MAX),
+                     "vkWaitForFences(mirror copy)") ||
+        !VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkResetCommandBuffer(g_command_buffer, 0),
+                     "vkResetCommandBuffer(mirror copy)")) {
+        return false;
+    }
+
+    VkCommandBufferBeginInfo begin_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkBeginCommandBuffer(
+                         g_command_buffer, &begin_info),
+                     "vkBeginCommandBuffer(mirror copy)")) {
+        return false;
+    }
+
+    VkImageMemoryBarrier presenter_to_transfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    presenter_to_transfer.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    presenter_to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    presenter_to_transfer.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    presenter_to_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    presenter_to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presenter_to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presenter_to_transfer.image = presenter_image;
+    presenter_to_transfer.subresourceRange = range;
+
+    VkImageMemoryBarrier mirror_to_transfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    mirror_to_transfer.srcAccessMask = 0;
+    mirror_to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mirror_to_transfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    mirror_to_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    mirror_to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mirror_to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mirror_to_transfer.image = g_mirror_source_image;
+    mirror_to_transfer.subresourceRange = range;
+
+    const std::array pre_barriers{presenter_to_transfer, mirror_to_transfer};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier(
+        g_command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+        0, nullptr, 0, nullptr, static_cast<u32>(pre_barriers.size()), pre_barriers.data());
+
+    VkImageCopy copy{};
+    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.srcSubresource.layerCount = 1;
+    copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.dstSubresource.layerCount = 1;
+    copy.extent = {width, height, 1};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyImage(
+        g_command_buffer, presenter_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        g_mirror_source_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+    VkImageMemoryBarrier presenter_to_shader{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    presenter_to_shader.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    presenter_to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    presenter_to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    presenter_to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    presenter_to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presenter_to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presenter_to_shader.image = presenter_image;
+    presenter_to_shader.subresourceRange = range;
+
+    VkImageMemoryBarrier mirror_to_shader{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    mirror_to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mirror_to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    mirror_to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    mirror_to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    mirror_to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mirror_to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mirror_to_shader.image = g_mirror_source_image;
+    mirror_to_shader.subresourceRange = range;
+
+    const std::array post_barriers{presenter_to_shader, mirror_to_shader};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier(
+        g_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+        0, nullptr, 0, nullptr, static_cast<u32>(post_barriers.size()), post_barriers.data());
+
+    if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkEndCommandBuffer(g_command_buffer),
+                     "vkEndCommandBuffer(mirror copy)") ||
+        !VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkResetFences(g_vk_device, 1, &g_command_fence),
+                     "vkResetFences(mirror copy)")) {
+        return false;
+    }
+
+    VkSubmitInfo submit_info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &g_command_buffer;
+    {
+        std::scoped_lock queue_lock{*g_vk_queue_submit_mutex};
+        if (!VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit(
+                             g_vk_queue, 1, &submit_info, g_command_fence),
+                         "vkQueueSubmit(mirror copy)")) {
+            return false;
+        }
+    }
+
+    return VkSucceeded(VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitForFences(
+                           g_vk_device, 1, &g_command_fence, VK_TRUE, UINT64_MAX),
+                       "vkWaitForFences(mirror copy submitted)");
 }
 
 template <typename T>
@@ -190,6 +408,8 @@ Pose ToPose(const XrPosef& pose) {
 }
 
 void DestroyVulkanCommandResourcesLocked() {
+    DestroyMirrorSourceImageLocked();
+
     if (g_vk_device != VK_NULL_HANDLE) {
         if (g_command_fence != VK_NULL_HANDLE) {
             VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitForFences(
@@ -249,8 +469,11 @@ void DestroySessionLocked() {
         g_latest_source_width = 0;
         g_latest_source_height = 0;
         g_latest_source_format = VK_FORMAT_UNDEFINED;
+        g_source_generation = 0;
+        g_consumed_source_generation = 0;
         g_logged_pump_entry = false;
     }
+    g_source_cv.notify_all();
     g_submitted_frame_count = 0;
     g_logged_source_frame = false;
     g_logged_wait_frame_entry = false;
@@ -454,10 +677,10 @@ bool CreateSwapchainsLocked() {
     }
 
     constexpr std::array preferred_formats = {
-        static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB),
+        static_cast<s64>(VK_FORMAT_B8G8R8A8_UNORM),
         static_cast<s64>(VK_FORMAT_B8G8R8A8_SRGB),
         static_cast<s64>(VK_FORMAT_R8G8B8A8_UNORM),
-        static_cast<s64>(VK_FORMAT_B8G8R8A8_UNORM),
+        static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB),
     };
 
     s64 selected_format = formats.front();
@@ -542,12 +765,19 @@ void PollEventsLocked() {
 
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
-    g_state.session_running = g_session_running;
+    {
+        // OpenXR frame thread must not hold g_mutex across xrWaitFrame. Only lock briefly
+        // while publishing the state snapshot consumed by guest HMD/tracker calls.
+        std::scoped_lock state_lock{g_mutex};
+        g_state.session_running = g_session_running;
+    }
 }
 
 bool RenderSwapchainImageLocked(SwapchainData& swapchain, VkImage source_image,
                                      u32 source_width, u32 source_height,
                                      VkFormat source_format, const XrColor4f& fallback_color) {
+    std::scoped_lock command_lock{g_command_mutex};
+
     u32 image_index = 0;
     XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     if (!XrSucceeded(xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &image_index),
@@ -801,6 +1031,7 @@ bool RunOpenXRFrameLocked() {
     }
 
     if (located_views) {
+        std::scoped_lock state_lock{g_mutex};
         g_state.left_eye_pose = ToPose(views[0].pose);
         g_state.right_eye_pose = ToPose(views[1].pose);
     }
@@ -811,6 +1042,7 @@ bool RunOpenXRFrameLocked() {
                     "xrLocateSpace(view)") &&
         (head_location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
         (head_location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+        std::scoped_lock state_lock{g_mutex};
         g_state.head_pose = ToPose(head_location.pose);
     }
 
@@ -821,16 +1053,24 @@ bool RunOpenXRFrameLocked() {
 
     bool rendered = frame_state.shouldRender && located_views;
     constexpr XrColor4f clear_color{0.015f, 0.02f, 0.04f, 1.0f};
+    const char* test_clear_env = std::getenv("SHADVR_OPENXR_TEST_CLEAR");
+    const bool test_clear =
+        test_clear_env != nullptr &&
+        (test_clear_env[0] == '1' || test_clear_env[0] == 't' ||
+         test_clear_env[0] == 'T' || test_clear_env[0] == 'y' ||
+         test_clear_env[0] == 'Y');
     VkImage source_image = VK_NULL_HANDLE;
     u32 source_width = 0;
     u32 source_height = 0;
     VkFormat source_format = VK_FORMAT_UNDEFINED;
+    u64 source_generation = 0;
     {
         std::scoped_lock source_lock{g_source_mutex};
         source_image = g_latest_source_image;
         source_width = g_latest_source_width;
         source_height = g_latest_source_height;
         source_format = g_latest_source_format;
+        source_generation = g_source_generation;
     }
     if (source_image != VK_NULL_HANDLE && !g_logged_source_frame) {
         LOG_INFO(Lib_Hmd, "OpenXR mirroring presenter frame: {}x{}, Vulkan format {}",
@@ -840,8 +1080,22 @@ bool RunOpenXRFrameLocked() {
 
     if (rendered) {
         for (u32 eye = 0; eye < StereoViewCount; ++eye) {
-            if (!RenderSwapchainImageLocked(g_swapchains[eye], source_image, source_width,
-                                            source_height, source_format, clear_color)) {
+            // This diagnostic bypasses the presenter image entirely. Seeing magenta in the
+            // left eye and cyan in the right proves that swapchain acquisition, Vulkan writes,
+            // layer submission, and the OpenXR compositor path are functioning.
+            const VkImage eye_source = test_clear ? VK_NULL_HANDLE : source_image;
+            const XrColor4f eye_clear =
+                test_clear ? (eye == 0 ? XrColor4f{1.0f, 0.0f, 1.0f, 1.0f}
+                                       : XrColor4f{0.0f, 1.0f, 1.0f, 1.0f})
+                           : clear_color;
+            if (!RenderSwapchainImageLocked(g_swapchains[eye], eye_source, source_width,
+                                            source_height, source_format, eye_clear)) {
+                if (!g_logged_eye_copy_failure) {
+                    LOG_WARNING(Lib_Hmd,
+                                "OpenXR failed rendering eye {} swapchain with source image {}",
+                                eye, source_image != VK_NULL_HANDLE);
+                    g_logged_eye_copy_failure = true;
+                }
                 rendered = false;
                 break;
             }
@@ -860,6 +1114,18 @@ bool RunOpenXRFrameLocked() {
             LOG_INFO(Lib_Hmd, "OpenXR rendered both eye swapchains");
             g_logged_rendered_frame = true;
         }
+    }
+
+    // The presenter's VkImage belongs to a reusable frame pool. RenderSwapchainImageLocked()
+    // waits for both eye blits to finish, so it is now safe to let Present() recycle this frame.
+    if (rendered && source_image != VK_NULL_HANDLE && source_generation != 0) {
+        {
+            std::scoped_lock source_lock{g_source_mutex};
+            if (source_generation > g_consumed_source_generation) {
+                g_consumed_source_generation = source_generation;
+            }
+        }
+        g_source_cv.notify_all();
     }
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -897,14 +1163,14 @@ bool RunOpenXRFrameLocked() {
 void OpenXRFrameThreadMain() {
     LOG_INFO(Lib_Hmd, "OpenXR background frame loop started");
     while (!g_frame_thread_stop.load(std::memory_order_acquire)) {
-        bool runtime_paced = false;
-        {
-            std::scoped_lock lock{g_mutex};
-            if (g_frame_thread_stop.load(std::memory_order_relaxed)) {
-                break;
-            }
-            runtime_paced = RunOpenXRFrameLocked();
+        if (g_frame_thread_stop.load(std::memory_order_relaxed)) {
+            break;
         }
+
+        // Session lifetime is safe here: DetachVulkan()/Shutdown() stop and join this thread
+        // before destroying the OpenXR session. Holding g_mutex across xrWaitFrame starves
+        // guest calls such as sceVrTrackerGetResult/GpuSubmit that need GetState().
+        const bool runtime_paced = RunOpenXRFrameLocked();
 
         // xrWaitFrame paces the loop while the session is running. Before READY (and after
         // STOPPING), keep polling events without burning a CPU core.
@@ -925,6 +1191,7 @@ void StartOpenXRFrameThreadLocked() {
 
 void StopOpenXRFrameThread() {
     g_frame_thread_stop.store(true, std::memory_order_release);
+    g_source_cv.notify_all();
     if (g_frame_thread.joinable()) {
         g_frame_thread.join();
     }
@@ -1127,16 +1394,35 @@ void PumpFrame(void* source_image_handle, u32 source_width, u32 source_height,
         return;
     }
 
-    std::scoped_lock source_lock{g_source_mutex};
-    g_latest_source_image = static_cast<VkImage>(source_image_handle);
+    const VkImage presenter_image = static_cast<VkImage>(source_image_handle);
+    const VkFormat source_format = static_cast<VkFormat>(source_format_value);
+    if (!CopyPresenterFrameToMirror(presenter_image, source_width, source_height, source_format)) {
+        LOG_WARNING(Lib_Hmd, "OpenXR failed to copy presenter frame into mirror source image");
+        return;
+    }
+
+    std::unique_lock source_lock{g_source_mutex};
+    g_latest_source_image = g_mirror_source_image;
     g_latest_source_width = source_width;
     g_latest_source_height = source_height;
-    g_latest_source_format = static_cast<VkFormat>(source_format_value);
+    g_latest_source_format = source_format;
+    const u64 generation = ++g_source_generation;
 
     if (!g_logged_pump_entry) {
         LOG_INFO(Lib_Hmd, "OpenXR cached presenter frame: {}x{}, Vulkan format {}",
                  source_width, source_height, source_format_value);
         g_logged_pump_entry = true;
+    }
+
+    const bool consumed = g_source_cv.wait_for(
+        source_lock, std::chrono::milliseconds(250), [&] {
+            return g_consumed_source_generation >= generation ||
+                   g_frame_thread_stop.load(std::memory_order_acquire);
+        });
+    if (!consumed) {
+        LOG_WARNING(Lib_Hmd,
+                    "OpenXR kept presenter frame generation {} cached after copy wait timed out",
+                    generation);
     }
 #endif
 }

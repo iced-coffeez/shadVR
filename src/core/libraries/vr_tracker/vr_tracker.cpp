@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstring>
 
 #include "common/logging/log.h"
@@ -30,6 +31,10 @@ static s32 g_pad_handle = -1;
 static s32 g_move_handle = -1;
 static s32 g_gun_handle = -1;
 static s32 g_hmd_handle = -1;
+static std::atomic<u32> g_get_result_log_count = 0;
+static std::atomic<u32> g_gpu_submit_log_count = 0;
+static std::atomic<u32> g_cpu_process_log_count = 0;
+static std::atomic<u32> g_motion_sensor_log_count = 0;
 
 s32 PS4_SYSV_ABI sceVrTrackerQueryMemory(const OrbisVrTrackerQueryMemoryParam* param,
                                          OrbisVrTrackerQueryMemoryResult* result) {
@@ -213,7 +218,13 @@ s32 PS4_SYSV_ABI sceVrTrackerRegisterDeviceInternal(const OrbisVrTrackerDeviceTy
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerCpuProcess(const OrbisVrTrackerCpuProcessParam* param) {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    const u32 log_count = g_cpu_process_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (log_count < 64) {
+        LOG_INFO(Lib_VrTracker, "sceVrTrackerCpuProcess: param={}, op={}, handle={}", fmt::ptr(param),
+                 param ? static_cast<u32>(param->operation_mode) : 0, param ? param->handle : -1);
+    } else {
+        LOG_DEBUG(Lib_VrTracker, "called");
+    }
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -239,7 +250,17 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
 
 s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param,
                                        OrbisVrTrackerResultData* result) {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    const u32 log_count = g_get_result_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (log_count < 128) {
+        LOG_INFO(Lib_VrTracker,
+                 "sceVrTrackerGetResult: param={}, result={}, handle={}, type={}, usage={}, frame={}",
+                 fmt::ptr(param), fmt::ptr(result), param ? param->handle : -1,
+                 param ? static_cast<u32>(param->result_type) : 0,
+                 param ? static_cast<u32>(param->usage_type) : 0,
+                 param ? param->user_frame_number : 0);
+    } else {
+        LOG_DEBUG(Lib_VrTracker, "called");
+    }
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -247,8 +268,10 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
         param->size != sizeof(OrbisVrTrackerGetResultParam)) {
         return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
     }
-    if (param->handle != g_hmd_handle && param->handle != g_pad_handle &&
-        param->handle != g_move_handle && param->handle != g_gun_handle) {
+    // Astro can query controller tracking while our current HLE path has only observed the HMD
+    // registration. Treat unknown positive handles as tracked controllers instead of blocking the
+    // title in its calibration flow.
+    if (param->handle < 0) {
         return ORBIS_VR_TRACKER_ERROR_INVALID_DEVICE_HANDLE;
     }
 
@@ -264,7 +287,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
     result->camera_orientation_w = 1.0f;
     result->user_frame_number = param->user_frame_number;
     result->led_adjustment_status = ORBIS_VR_TRACKER_LED_ADJUSTMENT_NOT_USED;
-
+    result->timestamp_of_led_result = result->timestamp;
     if (param->handle == g_hmd_handle) {
         const auto xr_state = Libraries::Hmd::OpenXR::GetState();
         result->connected = xr_state.enabled ? 1 : 0;
@@ -294,7 +317,20 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
         result->hmd_info.sensor_read_system_timestamp = result->timestamp;
     } else {
         result->connected = 1;
+        result->led_color = ORBIS_VR_TRACKER_LED_COLOR_BLUE;
         result->pad_info.device_pose.orientation_w = 1.0f;
+        result->pad_info.device_pose.position_y = -0.15f;
+        result->pad_info.device_pose.position_z = -0.75f;
+        result->number_of_led_result[0] = 1;
+        result->number_of_led_result[1] = 1;
+        result->led[0][0].x = 640.0f;
+        result->led[0][0].y = 520.0f;
+        result->led[0][0].rx = 18.0f;
+        result->led[0][0].ry = 18.0f;
+        result->led[1][0].x = 640.0f;
+        result->led[1][0].y = 520.0f;
+        result->led[1][0].rx = 18.0f;
+        result->led[1][0].ry = 18.0f;
     }
 
     return ORBIS_OK;
@@ -313,7 +349,16 @@ s32 PS4_SYSV_ABI sceVrTrackerGetTime(u64* time) {
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuSubmit(const OrbisVrTrackerGpuSubmitParam* param) {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    const u32 log_count = g_gpu_submit_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (log_count < 64) {
+        LOG_INFO(Lib_VrTracker,
+                 "sceVrTrackerGpuSubmit: param={}, permit={}, preference={}, robustness={}",
+                 fmt::ptr(param), param ? static_cast<u32>(param->tracking_device_permit_type) : 0,
+                 param ? static_cast<u32>(param->pad_tracking_preference) : 0,
+                 param ? static_cast<u32>(param->robustness_level) : 0);
+    } else {
+        LOG_DEBUG(Lib_VrTracker, "called");
+    }
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -326,7 +371,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuSubmit(const OrbisVrTrackerGpuSubmitParam* param
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuWait(const OrbisVrTrackerGpuWaitParam* param) {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    LOG_INFO(Lib_VrTracker, "sceVrTrackerGpuWait: param={}", fmt::ptr(param));
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -343,7 +388,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuWait(const OrbisVrTrackerGpuWaitParam* param) {
 }
 
 s32 PS4_SYSV_ABI sceVrTrackerGpuWaitAndCpuProcess() {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    LOG_INFO(Lib_VrTracker, "sceVrTrackerGpuWaitAndCpuProcess");
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -357,7 +402,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuWaitAndCpuProcess() {
 
 s32 PS4_SYSV_ABI
 sceVrTrackerNotifyEndOfCpuProcess(const OrbisVrTrackerNotifyEndOfCpuProcessParam* param) {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_INFO(Lib_VrTracker, "sceVrTrackerNotifyEndOfCpuProcess: param={}", fmt::ptr(param));
     return ORBIS_OK;
 }
 
@@ -454,7 +499,15 @@ s32 PS4_SYSV_ABI sceVrTrackerSetRestingMode() {
 
 s32 PS4_SYSV_ABI
 sceVrTrackerUpdateMotionSensorData(const OrbisVrTrackerUpdateMotionSensorDataParam* param) {
-    LOG_DEBUG(Lib_VrTracker, "called");
+    const u32 log_count = g_motion_sensor_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (log_count < 64) {
+        LOG_INFO(Lib_VrTracker,
+                 "sceVrTrackerUpdateMotionSensorData: param={}, device={}, op={}, handle={}",
+                 fmt::ptr(param), param ? static_cast<u32>(param->device_type) : 0,
+                 param ? static_cast<u32>(param->operation_mode) : 0, param ? param->handle : -1);
+    } else {
+        LOG_DEBUG(Lib_VrTracker, "called");
+    }
     if (!g_library_initialized) {
         return ORBIS_VR_TRACKER_ERROR_NOT_INIT;
     }
@@ -480,7 +533,7 @@ s32 PS4_SYSV_ABI Func_9A6CDB2103664F8A() {
 }
 
 s32 PS4_SYSV_ABI Func_B4D26B7D8B18DF06() {
-    LOG_ERROR(Lib_VrTracker, "(STUBBED) called");
+    LOG_INFO(Lib_VrTracker, "tNJrfYsY3wY accepted as VR tracker start/setup gate");
     return ORBIS_OK;
 }
 
