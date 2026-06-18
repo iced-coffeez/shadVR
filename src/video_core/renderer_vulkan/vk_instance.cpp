@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/types.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -221,8 +222,16 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 32> enabled_extensions;
+    std::vector<const char*> enabled_extensions;
+    enabled_extensions.reserve(48);
     const auto add_extension = [&](std::string_view extension) -> bool {
+        const bool already_enabled =
+            std::ranges::any_of(enabled_extensions, [&](const char* enabled) {
+                return extension == enabled;
+            });
+        if (already_enabled) {
+            return true;
+        }
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
                          [&](const std::string& name) { return name == extension; });
@@ -245,6 +254,13 @@ bool Instance::CreateDevice() {
     ASSERT_MSG(add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}",
                VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+
+    const auto openxr_extensions =
+        Libraries::Hmd::OpenXR::GetRequiredVulkanDeviceExtensions();
+    for (const auto& extension : openxr_extensions) {
+        ASSERT_MSG(add_extension(extension),
+                   "Required OpenXR Vulkan device extension unavailable: {}", extension);
+    }
 
     // Optional
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);

@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -286,7 +287,17 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version));
 
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
-    const auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
+    auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
+    const auto openxr_extensions =
+        Libraries::Hmd::OpenXR::GetRequiredVulkanInstanceExtensions();
+    for (const auto& extension : openxr_extensions) {
+        const bool already_enabled = std::ranges::any_of(extensions, [&](const char* enabled) {
+            return extension == enabled;
+        });
+        if (!already_enabled) {
+            extensions.push_back(extension.c_str());
+        }
+    }
 
     const vk::ApplicationInfo application_info = {
         .pApplicationName = "shadPS4",

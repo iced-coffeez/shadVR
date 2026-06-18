@@ -68,8 +68,10 @@ struct OrbisHmdEyeOffset {
 };
 
 // Reprojection
-s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer();
-s32 PS4_SYSV_ABI sceHmdReprojectionAddDisplayBuffer();
+s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+s32 PS4_SYSV_ABI sceHmdReprojectionAddDisplayBuffer(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
 s32 PS4_SYSV_ABI sceHmdReprojectionClearUserEventEnd();
 s32 PS4_SYSV_ABI sceHmdReprojectionClearUserEventStart();
 s32 PS4_SYSV_ABI sceHmdReprojectionDebugGetLastInfo();
@@ -83,18 +85,24 @@ s32 PS4_SYSV_ABI sceHmdReprojectionQueryGarlicBuffSize();
 s32 PS4_SYSV_ABI sceHmdReprojectionQueryOnionBuffAlign();
 s32 PS4_SYSV_ABI sceHmdReprojectionQueryOnionBuffSize();
 s32 PS4_SYSV_ABI sceHmdReprojectionSetCallback();
-s32 PS4_SYSV_ABI sceHmdReprojectionSetDisplayBuffers();
+s32 PS4_SYSV_ABI sceHmdReprojectionSetDisplayBuffers(u32 a0, u32 a1, u32 a2, u32 a3);
 s32 PS4_SYSV_ABI sceHmdReprojectionSetOutputMinColor();
 s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventEnd(Kernel::OrbisKernelEqueue eq, s32 id);
 s32 PS4_SYSV_ABI sceHmdReprojectionSetUserEventStart(Kernel::OrbisKernelEqueue eq, s32 id);
-s32 PS4_SYSV_ABI sceHmdReprojectionStart();
-s32 PS4_SYSV_ABI sceHmdReprojectionStart2dVr();
+s32 PS4_SYSV_ABI sceHmdReprojectionStart(const u64* eye_data, const void* frame_info,
+                                            u64 frame_index, u64 flags);
+s32 PS4_SYSV_ABI sceHmdReprojectionStart2dVr(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
 s32 PS4_SYSV_ABI sceHmdReprojectionStartCapture();
 s32 PS4_SYSV_ABI sceHmdReprojectionStartLiveCapture();
-s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer2();
-s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNear();
-s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNearWithOverlay();
-s32 PS4_SYSV_ABI sceHmdReprojectionStartWithOverlay();
+s32 PS4_SYSV_ABI sceHmdReprojectionStartMultilayer2(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNear(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+s32 PS4_SYSV_ABI sceHmdReprojectionStartWideNearWithOverlay(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+s32 PS4_SYSV_ABI sceHmdReprojectionStartWithOverlay(
+    u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
 s32 PS4_SYSV_ABI sceHmdReprojectionStop();
 s32 PS4_SYSV_ABI sceHmdReprojectionStopCapture();
 s32 PS4_SYSV_ABI sceHmdReprojectionStopLiveCapture();

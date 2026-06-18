@@ -9,6 +9,7 @@
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/hmd/openxr_bridge.h"
 #include "core/libraries/system/systemservice.h"
 #include "imgui/notifications_layer.h"
 #include "imgui/renderer/imgui_core.h"
@@ -497,6 +498,19 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       swapchain{instance, window},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
+    if (Libraries::Hmd::OpenXR::IsEnabled()) {
+        const bool attached = Libraries::Hmd::OpenXR::AttachVulkan(
+            static_cast<VkInstance>(instance.GetInstance()),
+            static_cast<VkPhysicalDevice>(instance.GetPhysicalDevice()),
+            static_cast<VkDevice>(instance.GetDevice()),
+            static_cast<VkQueue>(instance.GetGraphicsQueue()),
+            instance.GetGraphicsQueueFamilyIndex(), 0, &Scheduler::submit_mutex);
+        if (!attached) {
+            LOG_WARNING(Render_Vulkan,
+                        "OpenXR was enabled, but the Vulkan session could not be attached");
+        }
+    }
+
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
@@ -528,6 +542,7 @@ Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
+    Libraries::Hmd::OpenXR::DetachVulkan();
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());
@@ -1093,6 +1108,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }
+
+    Libraries::Hmd::OpenXR::PumpFrame(
+        reinterpret_cast<void*>(static_cast<VkImage>(frame->image)), frame->width, frame->height,
+        static_cast<u32>(swapchain.GetSurfaceFormat().format));
 
     free_frame();
     if (!is_reusing_frame) {
